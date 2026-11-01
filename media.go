@@ -1,0 +1,247 @@
+// Package media is the shared image and file upload standard for nerdynz apps (cliq, scribe,
+// skeleton and anything started from skeleton). It owns the routes, the image and file tables,
+// where uploads land on disk and the image processing job. docs/uploads.md is the contract.
+package media
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/cschleiden/go-workflows/backend"
+	"github.com/cschleiden/go-workflows/client"
+	"github.com/cschleiden/go-workflows/workflow"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+const (
+	DefaultMaxImageBytes = 20 << 20
+	DefaultMaxFileBytes  = 50 << 20
+)
+
+// DB is the slice of *pgxpool.Pool media uses, so a datastore's Pool can be passed straight in
+type DB interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type Config struct {
+	DB DB
+
+	// Site returns the site a request belongs to, or an error when the request isn't allowed to
+	// touch uploads (not logged in, etc), which is answered with a 401. Every query and every
+	// folder on disk is scoped to it. Required: there's no way to mount these routes unauthenticated.
+	Site func(*http.Request) (string, error)
+
+	// RoutePrefix goes in front of every route, e.g. "/api" gives /api/image. Default "".
+	RoutePrefix string
+
+	// ImageRoot is the folder images (and their processed crops) are written to, ImagePath the
+	// public URL it's served from via ImageServer. Defaults "./uploads/images" and "/uploads/images".
+	ImageRoot string
+	ImagePath string
+
+	// FileRoot is the folder files are written to. It's never served directly; files only go out
+	// through the authenticated download route. Default "./uploads/files".
+	FileRoot string
+
+	MaxImageBytes int64 // default DefaultMaxImageBytes
+	MaxFileBytes  int64 // default DefaultMaxFileBytes
+
+	// FileExtensions are the extensions /file accepts (lower case, with the dot). Default
+	// DefaultFileExtensions.
+	FileExtensions []string
+
+	// Workflows, when set, runs image processing as a go-workflows job on Queue, so it survives a
+	// restart. Queue is required with it: apps sharing a database must each use their own, because
+	// the job has to run in the app whose disk holds the image. Without Workflows images are
+	// processed in a goroutine.
+	Workflows backend.Backend
+	Queue     workflow.Queue
+
+	Logger *slog.Logger
+}
+
+type Service struct {
+	cfg       Config
+	db        DB
+	log       *slog.Logger
+	wfc       *client.Client
+	fileTypes map[string]bool
+}
+
+func New(cfg Config) (*Service, error) {
+	if cfg.DB == nil {
+		return nil, errors.New("media: DB is required")
+	}
+	if cfg.Site == nil {
+		return nil, errors.New("media: Site is required")
+	}
+	if cfg.Workflows != nil && cfg.Queue == "" {
+		return nil, errors.New("media: Queue is required when Workflows is set")
+	}
+	cfg.RoutePrefix = strings.TrimSuffix(cfg.RoutePrefix, "/")
+	cfg.ImageRoot = withDefault(cfg.ImageRoot, "./uploads/images")
+	cfg.ImagePath = strings.TrimSuffix(withDefault(cfg.ImagePath, "/uploads/images"), "/")
+	cfg.FileRoot = withDefault(cfg.FileRoot, "./uploads/files")
+	if cfg.MaxImageBytes <= 0 {
+		cfg.MaxImageBytes = DefaultMaxImageBytes
+	}
+	if cfg.MaxFileBytes <= 0 {
+		cfg.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if cfg.FileExtensions == nil {
+		cfg.FileExtensions = DefaultFileExtensions
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+
+	s := &Service{cfg: cfg, db: cfg.DB, log: cfg.Logger, fileTypes: map[string]bool{}}
+	for _, ext := range cfg.FileExtensions {
+		s.fileTypes[strings.ToLower(ext)] = true
+	}
+	if cfg.Workflows != nil {
+		s.wfc = client.New(cfg.Workflows)
+		if err := s.startWorker(context.Background()); err != nil {
+			return nil, fmt.Errorf("media: starting the image worker: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// Route is one upload endpoint. Path uses bone/mantra style params (":ulid"); the handlers read
+// the ulid from the URL themselves, so any router that matches the path will do.
+type Route struct {
+	Method  string
+	Path    string
+	Handler http.Handler
+}
+
+func (s *Service) Routes() []Route {
+	p := s.cfg.RoutePrefix
+	return []Route{
+		{http.MethodPost, p + "/image", http.HandlerFunc(s.uploadImage)},
+		{http.MethodGet, p + "/images", http.HandlerFunc(s.listImages)},
+		{http.MethodGet, p + "/image/:ulid", http.HandlerFunc(s.getImage)},
+		{http.MethodDelete, p + "/image/:ulid", http.HandlerFunc(s.deleteImage)},
+		{http.MethodPost, p + "/file", http.HandlerFunc(s.uploadFile)},
+		{http.MethodGet, p + "/files", http.HandlerFunc(s.listFiles)},
+		{http.MethodGet, p + "/file/:ulid", http.HandlerFunc(s.getFile)},
+		{http.MethodGet, p + "/file/:ulid/download", http.HandlerFunc(s.downloadFile)},
+		{http.MethodDelete, p + "/file/:ulid", http.HandlerFunc(s.deleteFile)},
+	}
+}
+
+// Mount registers every route, e.g. with bone: svc.Mount(r.Mux.Register)
+func Mount[R any](s *Service, register func(method, path string, h http.Handler) R) {
+	for _, r := range s.Routes() {
+		register(r.Method, r.Path, r.Handler)
+	}
+}
+
+// ImagePath is the public URL images are served from, for mounting ImageServer
+func (s *Service) ImagePath() string { return s.cfg.ImagePath }
+
+// ImageServer serves ImageRoot; mount it at ImagePath + "/". Images are public (they end up on
+// websites), which is why /image only accepts files that decode as images.
+func (s *Service) ImageServer() http.Handler {
+	fs := http.StripPrefix(s.cfg.ImagePath+"/", http.FileServer(noDirs{http.Dir(s.cfg.ImageRoot)}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fs.ServeHTTP(w, r)
+	})
+}
+
+// noDirs stops http.FileServer listing folders
+type noDirs struct{ fs http.FileSystem }
+
+func (n noDirs) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err == nil && st.IsDir() {
+		f.Close()
+		return nil, errNotFound
+	}
+	return f, nil
+}
+
+var (
+	errNotFound = errors.New("not found")
+	// ulids from security.ULID / oklog are upper case, the database's ulid() default may not be
+	ulidPattern = regexp.MustCompile(`^[0-9A-Za-z]{26}$`)
+	sitePattern = regexp.MustCompile(`^[0-9A-Za-z_-]{1,64}$`)
+)
+
+// site resolves and checks the request's site; it ends up in folder names, hence the pattern
+func (s *Service) site(w http.ResponseWriter, r *http.Request) (string, bool) {
+	siteUlid, err := s.cfg.Site(r)
+	if err != nil || siteUlid == "" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return "", false
+	}
+	if !sitePattern.MatchString(siteUlid) {
+		s.log.Error("media: site ulid isn't safe to use", "site", siteUlid)
+		http.Error(w, "invalid site", http.StatusInternalServerError)
+		return "", false
+	}
+	return siteUlid, true
+}
+
+// ulidParam pulls the ulid out of /image/:ulid, /file/:ulid and /file/:ulid/download
+func ulidParam(w http.ResponseWriter, r *http.Request, after string) (string, bool) {
+	_, rest, ok := strings.Cut(r.URL.Path, after)
+	ulid := strings.TrimSuffix(rest, "/download")
+	if !ok || !ulidPattern.MatchString(ulid) {
+		http.Error(w, "ulid is required", http.StatusBadRequest)
+		return "", false
+	}
+	return ulid, true
+}
+
+type Paged[T any] struct {
+	Records []T `json:"records"`
+	Total   int `json:"total"`
+	Page    int `json:"page"`
+	Limit   int `json:"limit"`
+}
+
+func pageParams(r *http.Request) (page, limit int) {
+	page, limit = 1, 50
+	fmt.Sscan(r.URL.Query().Get("page"), &page)
+	fmt.Sscan(r.URL.Query().Get("limit"), &limit)
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	return page, limit
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func (s *Service) serverError(w http.ResponseWriter, msg string, err error) {
+	s.log.Error("media: "+msg, "err", err)
+	http.Error(w, msg, http.StatusInternalServerError)
+}
+
+func withDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}

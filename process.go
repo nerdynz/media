@@ -1,0 +1,157 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	webp "github.com/HugoSmits86/nativewebp"
+	"github.com/cschleiden/go-workflows/client"
+	"github.com/cschleiden/go-workflows/worker"
+	"github.com/cschleiden/go-workflows/workflow"
+	"github.com/oklog/ulid/v2"
+	"golang.org/x/image/draw"
+)
+
+type Size struct {
+	Name  string
+	Width int
+}
+
+// Sizes are the crops written beside every original as <name>_<size>.webp. A crop is never
+// scaled up, so a small original gives smaller files than these widths.
+var Sizes = []Size{
+	{"mobile", 1024},
+	{"tablet", 1216},
+	{"desktop", 1600},
+	{"widescreen", 1920},
+	{"fullhd", 2440},
+}
+
+func (s *Service) queueProcessing(ctx context.Context, img *Image) {
+	if s.wfc == nil {
+		go func() {
+			if err := s.ProcessImage(context.Background(), img.SiteUlid, img.ImageUlid); err != nil {
+				s.log.Error("media: processing image", "image", img.ImageUlid, "err", err)
+			}
+		}()
+		return
+	}
+	_, err := s.wfc.CreateWorkflowInstance(ctx, client.WorkflowInstanceOptions{
+		Queue:      s.cfg.Queue,
+		InstanceID: "media-image-" + ulid.Make().String(),
+	}, ProcessMediaImageWorkflow, img.SiteUlid, img.ImageUlid)
+	if err != nil {
+		s.log.Error("media: queueing image processing", "image", img.ImageUlid, "err", err)
+	}
+}
+
+// ProcessImage writes every size for an image and marks it processed. Safe to rerun.
+func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) error {
+	img, err := s.LoadImage(ctx, siteUlid, imageUlid)
+	if err != nil {
+		return fmt.Errorf("loading image: %w", err)
+	}
+	original, err := s.imageDiskPath(img.Image)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(original)
+	if err != nil {
+		return err
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("decoding %s: %w", img.Image, err)
+	}
+	if err := writeCrops(src, img, strings.TrimSuffix(original, filepath.Ext(original))); err != nil {
+		return err
+	}
+	// only if nobody recropped while this ran, otherwise their job marks it
+	_, err = s.db.Exec(ctx, `UPDATE image SET is_processed = true WHERE site_ulid = $1 AND image_ulid = $2 AND date_modified = $3`,
+		siteUlid, imageUlid, img.DateModified)
+	return err
+}
+
+func writeCrops(src image.Image, img *Image, base string) error {
+	crop := cropRect(img, src.Bounds())
+	for _, sz := range Sizes {
+		w := min(sz.Width, crop.Dx())
+		h := max(1, int(math.Round(float64(w)*float64(crop.Dy())/float64(crop.Dx()))))
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.CatmullRom.Scale(dst, dst.Rect, src, crop, draw.Src, nil)
+
+		var buf bytes.Buffer
+		if err := webp.Encode(&buf, dst, nil); err != nil {
+			return fmt.Errorf("encoding %s: %w", sz.Name, err)
+		}
+		if _, _, err := writeAtomic(base+"_"+sz.Name+".webp", &buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cropRect turns the cropper's geometry into a rectangle on the decoded image. The cropper shows
+// the image at Scale times its natural size, offset by Left/Top (negative once panned), inside a
+// CropWidth x CropHeight frame. Natural size is what the browser reported, so it's rescaled to
+// the decoded bounds in case they differ.
+func cropRect(img *Image, b image.Rectangle) image.Rectangle {
+	if img.Scale <= 0 || img.CropWidth <= 0 || img.CropHeight <= 0 {
+		return b
+	}
+	k := 1.0
+	if img.OriginalWidth > 0 {
+		k = float64(b.Dx()) / img.OriginalWidth
+	}
+	toSrc := func(v float64) float64 { return v / img.Scale * k }
+
+	r := image.Rect(
+		int(math.Round(toSrc(-img.Left))),
+		int(math.Round(toSrc(-img.Top))),
+		int(math.Round(toSrc(-img.Left+img.CropWidth))),
+		int(math.Round(toSrc(-img.Top+img.CropHeight))),
+	).Add(b.Min).Intersect(b)
+	if r.Empty() {
+		return b
+	}
+	return r
+}
+
+// ProcessMediaImageWorkflow runs ProcessMediaImage on the app's queue. Exported because
+// go-workflows registers workflows by function name.
+func ProcessMediaImageWorkflow(ctx workflow.Context, siteUlid, imageUlid string) error {
+	var a *activities
+	opts := workflow.DefaultActivityOptions
+	opts.RetryOptions.MaxAttempts = 3
+	_, err := workflow.ExecuteActivity[bool](ctx, opts, a.ProcessMediaImage, siteUlid, imageUlid).Get(ctx)
+	return err
+}
+
+type activities struct{ s *Service }
+
+func (a *activities) ProcessMediaImage(ctx context.Context, siteUlid, imageUlid string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	return true, a.s.ProcessImage(ctx, siteUlid, imageUlid)
+}
+
+func (s *Service) startWorker(ctx context.Context) error {
+	opts := worker.DefaultOptions
+	opts.WorkflowQueues = []workflow.Queue{s.cfg.Queue}
+	opts.ActivityQueues = []workflow.Queue{s.cfg.Queue}
+	w := worker.New(s.cfg.Workflows, &opts)
+	if err := w.RegisterWorkflow(ProcessMediaImageWorkflow); err != nil {
+		return err
+	}
+	if err := w.RegisterActivity(&activities{s}); err != nil {
+		return err
+	}
+	return w.Start(ctx)
+}
