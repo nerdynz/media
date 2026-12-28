@@ -109,7 +109,7 @@ origin.
 
 ## Image sizes
 
-Processing crops the original to the stored frame, then writes one WebP per size beside it as
+Processing crops the original to the stored frame, then writes one lossy WebP (quality 80) per size beside it as
 `<original name>_<size>.webp`:
 
 | Size         | Width |

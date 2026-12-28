@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	webp "github.com/HugoSmits86/nativewebp"
+	"github.com/gen2brain/webp"
 	"github.com/cschleiden/go-workflows/client"
 	"github.com/cschleiden/go-workflows/worker"
 	"github.com/cschleiden/go-workflows/workflow"
@@ -23,6 +23,10 @@ type Size struct {
 	Name  string
 	Width int
 }
+
+// webpQuality is the lossy quality crops are written at. Photos at 80 look the same as the original
+// at a fraction of the size; lossless webp came out bigger than the jpeg it was cut from.
+const webpQuality = 80
 
 // Sizes are the crops written beside every original as <name>_<size>.webp. A crop is never
 // scaled up, so a small original gives smaller files than these widths.
@@ -88,7 +92,7 @@ func writeCrops(src image.Image, img *Image, base string) error {
 		draw.CatmullRom.Scale(dst, dst.Rect, src, crop, draw.Src, nil)
 
 		var buf bytes.Buffer
-		if err := webp.Encode(&buf, dst, nil); err != nil {
+		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Method: webp.DefaultMethod}); err != nil {
 			return fmt.Errorf("encoding %s: %w", sz.Name, err)
 		}
 		if _, _, err := writeAtomic(base+"_"+sz.Name+".webp", &buf); err != nil {

@@ -3,8 +3,8 @@ module github.com/nerdynz/media
 go 1.25.0
 
 require (
-	github.com/HugoSmits86/nativewebp v1.3.0
 	github.com/cschleiden/go-workflows v1.4.2
+	github.com/gen2brain/webp v0.6.4
 	github.com/jackc/pgx/v5 v5.7.5
 	github.com/oklog/ulid/v2 v2.1.1
 	golang.org/x/image v0.38.0
@@ -14,6 +14,7 @@ require (
 	github.com/benbjohnson/clock v1.3.0 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
+	github.com/ebitengine/purego v0.10.1 // indirect
 	github.com/go-errors/errors v1.4.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
