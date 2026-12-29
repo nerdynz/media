@@ -1,0 +1,230 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/png"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// memDB holds one image row, enough for uploadImage: the select that loads it, and the update that saves it
+type memDB struct {
+	mu  sync.Mutex
+	img *Image
+}
+
+func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case len(sql) > 10 && contains(sql, "UPDATE image SET image ="):
+		if m.img == nil || m.img.ImageUlid != args[0] {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+		m.img.Image = args[2].(string)
+		m.img.OriginalWidth, m.img.OriginalHeight = args[3].(float64), args[4].(float64)
+		m.img.Top, m.img.Left, m.img.Scale = args[5].(float64), args[6].(float64), args[7].(float64)
+		m.img.CropWidth, m.img.CropHeight = args[8].(float64), args[9].(float64)
+		m.img.DateModified, m.img.IsProcessed = args[10].(time.Time), args[11].(bool)
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	case contains(sql, "INSERT INTO image"):
+		m.img = &Image{
+			ImageUlid: args[0].(string), SiteUlid: args[1].(string), Image: args[2].(string),
+			OriginalWidth: args[3].(float64), OriginalHeight: args[4].(float64),
+			Top: args[5].(float64), Left: args[6].(float64), Scale: args[7].(float64),
+			CropWidth: args[8].(float64), CropHeight: args[9].(float64),
+			DateCreated: args[10].(time.Time), DateModified: args[11].(time.Time), IsProcessed: args[12].(bool),
+		}
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
+	case contains(sql, "SET is_processed = true"):
+		if m.img != nil {
+			m.img.IsProcessed = true
+		}
+	}
+	return pgconn.NewCommandTag("UPDATE 1"), nil
+}
+
+func contains(s, sub string) bool { return bytes.Contains([]byte(s), []byte(sub)) }
+
+func (m *memDB) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.img == nil || (len(args) > 1 && m.img.ImageUlid != args[1]) {
+		return &memRows{}, nil
+	}
+	cp := *m.img
+	return &memRows{img: &cp}, nil
+}
+
+func (m *memDB) QueryRow(context.Context, string, ...any) pgx.Row { return errRow{} }
+
+func (m *memDB) get() Image {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return *m.img
+}
+
+type memRows struct {
+	img  *Image
+	done bool
+}
+
+func (r *memRows) Close()                                       {}
+func (r *memRows) Err() error                                   { return nil }
+func (r *memRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *memRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *memRows) Values() ([]any, error)                       { return nil, nil }
+func (r *memRows) RawValues() [][]byte                          { return nil }
+func (r *memRows) Conn() *pgx.Conn                              { return nil }
+func (r *memRows) Next() bool {
+	if r.img == nil || r.done {
+		return false
+	}
+	r.done = true
+	return true
+}
+func (r *memRows) Scan(dest ...any) error {
+	i := r.img
+	*(dest[0].(*string)), *(dest[1].(*string)) = i.ImageUlid, i.Image
+	*(dest[2].(*float64)), *(dest[3].(*float64)) = i.OriginalWidth, i.OriginalHeight
+	*(dest[4].(*float64)), *(dest[5].(*float64)), *(dest[6].(*float64)) = i.Top, i.Left, i.Scale
+	*(dest[7].(*float64)), *(dest[8].(*float64)) = i.CropWidth, i.CropHeight
+	*(dest[9].(*string)) = i.SiteUlid
+	*(dest[10].(*time.Time)), *(dest[11].(*time.Time)) = i.DateCreated, i.DateModified
+	*(dest[12].(*bool)) = i.IsProcessed
+	return nil
+}
+
+const testSite = "01HZY0000000000000000000AA"
+
+func newUploadService(t *testing.T) (*Service, *memDB) {
+	t.Helper()
+	db := &memDB{}
+	s, err := New(Config{
+		DB:        db,
+		Site:      func(*http.Request) (string, error) { return testSite, nil },
+		ImageRoot: t.TempDir(),
+		ImagePath: "/uploads/images",
+		FileRoot:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, db
+}
+
+func pngBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, w, h))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// post sends POST /image: a file (nil for none) and the form fields
+func post(t *testing.T, s *Service, file []byte, fields map[string]string) Image {
+	t.Helper()
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for k, v := range fields {
+		form.WriteField(k, v)
+	}
+	if file != nil {
+		part, _ := form.CreateFormFile("file", "x.png")
+		part.Write(file)
+	}
+	form.Close()
+	req := httptest.NewRequest(http.MethodPost, "/image", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.uploadImage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /image: %d %s", rec.Code, rec.Body.String())
+	}
+	var img Image
+	if err := json.Unmarshal(rec.Body.Bytes(), &img); err != nil {
+		t.Fatal(err)
+	}
+	// processing runs in a goroutine; let it finish before the temp folders go
+	for range 100 {
+		if db := s.db.(*memDB); db.get().IsProcessed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return img
+}
+
+type crop struct{ left, top, scale, w, h, natW, natH float64 }
+
+func cropOf(i Image) crop {
+	return crop{i.Left, i.Top, i.Scale, i.CropWidth, i.CropHeight, i.OriginalWidth, i.OriginalHeight}
+}
+
+// a cropped image that's replaced by a file of another size, with no crop fields, shows the whole new file:
+// docs/uploads.md says a crop left out means the whole image
+func TestReplacingAnImageUsesTheWholeNewFileWhenNoCropIsSent(t *testing.T) {
+	s, db := newUploadService(t)
+	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"x": "-100", "y": "-50", "scale": "2", "cropWidth": "400", "cropHeight": "300"})
+	if got, want := cropOf(first), (crop{-100, -50, 2, 400, 300, 800, 600}); got != want {
+		t.Fatalf("setup: crop = %+v, want %+v", got, want)
+	}
+
+	post(t, s, pngBytes(t, 1000, 500), map[string]string{"ulid": first.ImageUlid})
+	if got, want := cropOf(db.get()), (crop{0, 0, 1, 1000, 500, 1000, 500}); got != want {
+		t.Errorf("after replacing with a 1000x500 file: crop = %+v, want the whole image %+v", got, want)
+	}
+}
+
+func TestReplacingAnImageWithACropUsesIt(t *testing.T) {
+	s, db := newUploadService(t)
+	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"x": "-100", "y": "-50", "scale": "2", "cropWidth": "400", "cropHeight": "300"})
+
+	post(t, s, pngBytes(t, 1000, 500), map[string]string{"ulid": first.ImageUlid, "x": "-10", "y": "-20", "scale": "1", "cropWidth": "100", "cropHeight": "80"})
+	if got, want := cropOf(db.get()), (crop{-10, -20, 1, 100, 80, 1000, 500}); got != want {
+		t.Errorf("crop = %+v, want %+v", got, want)
+	}
+}
+
+// with no file it's a recrop, and the image's own size and file stay
+func TestRecroppingWithoutAFileStillWorks(t *testing.T) {
+	s, db := newUploadService(t)
+	first := post(t, s, pngBytes(t, 800, 600), nil)
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "-30", "y": "-40", "scale": "1", "cropWidth": "200", "cropHeight": "100"})
+	got := db.get()
+	if want := (crop{-30, -40, 1, 200, 100, 800, 600}); cropOf(got) != want {
+		t.Errorf("crop = %+v, want %+v", cropOf(got), want)
+	}
+	if got.Image != first.Image {
+		t.Errorf("a recrop changed the original: %q -> %q", first.Image, got.Image)
+	}
+}
+
+// a recrop that sends no crop keeps the one it has
+func TestRecroppingWithNoFieldsKeepsTheCrop(t *testing.T) {
+	s, db := newUploadService(t)
+	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"x": "-100", "y": "-50", "scale": "2", "cropWidth": "400", "cropHeight": "300"})
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid})
+	if got, want := cropOf(db.get()), (crop{-100, -50, 2, 400, 300, 800, 600}); got != want {
+		t.Errorf("crop = %+v, want %+v", got, want)
+	}
+}
+
+func TestANewImageWithNoCropUsesTheWholeFile(t *testing.T) {
+	s, db := newUploadService(t)
+	post(t, s, pngBytes(t, 640, 480), nil)
+	if got, want := cropOf(db.get()), (crop{0, 0, 1, 640, 480, 640, 480}); got != want {
+		t.Errorf("crop = %+v, want %+v", got, want)
+	}
+}

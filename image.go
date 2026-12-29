@@ -125,6 +125,8 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 			img = &Image{ImageUlid: ulid.Make().String(), SiteUlid: siteUlid, DateCreated: time.Now()}
 		} else {
 			oldOriginal = img.Image
+			// the old crop was for the old file. cropFromForm uses the whole new one unless this request sends a crop
+			img.Left, img.Top, img.Scale, img.CropWidth, img.CropHeight = 0, 0, 0, 0, 0
 		}
 
 		buf := bufio.NewReader(file)
