@@ -25,7 +25,7 @@ import (
 // the apps used before media, so existing front ends keep working.
 type Image struct {
 	ImageUlid string `json:"imageUlid"`
-	// Image is the original's public URL, e.g. /uploads/images/<site>/<ulid>.jpg
+	// Image is the original's URL, e.g. /uploads/images/<site>/<ulid>.jpg
 	Image          string    `json:"image"`
 	OriginalWidth  float64   `json:"originalWidth"`
 	OriginalHeight float64   `json:"originalHeight"`
@@ -38,8 +38,8 @@ type Image struct {
 	DateCreated    time.Time `json:"dateCreated"`
 	DateModified   time.Time `json:"dateModified"`
 	IsProcessed    bool      `json:"isProcessed"`
-	// IsSingle images get one compressed crop (SingleSize) instead of every size in Sizes, e.g. an image
-	// dropped into rich text
+	// IsSingle images got one compressed crop (SingleSize) instead of every size in Sizes: every image
+	// saved by an App, whose kind is recorded here so a change of kind doesn't misread old rows
 	IsSingle bool `json:"isSingle"`
 	// Sizes maps size name (mobile ... fullhd, or single) to its crop's URL, once processed
 	Sizes map[string]string `json:"sizes,omitempty"`
@@ -168,7 +168,7 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, "saving image", err)
 			return
 		}
-		img.Image = s.images.URL(key)
+		img.Image = s.imageURL(key)
 	case errors.Is(err, http.ErrMissingFile):
 		if img == nil {
 			http.Error(w, "send a file, or the ulid of an image to recrop", http.StatusBadRequest)
@@ -183,10 +183,7 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// left out, an existing image stays as it was
-	if v := r.FormValue("single"); v != "" {
-		img.IsSingle = v == "true" || v == "1"
-	}
+	img.IsSingle = s.cfg.Kind == App
 	img.IsProcessed = false
 	img.DateModified = time.Now()
 
@@ -198,7 +195,7 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		s.removeImageFiles(ctx, oldOriginal)
 	}
 
-	// a single image is one encode, so it's done before answering: the caller (rich text) puts the
+	// an App image is one encode, so it's done before answering: the caller (rich text) puts the
 	// compressed url straight into what it saves, and the original would otherwise be the only url there is
 	if img.IsSingle {
 		if err := s.ProcessImage(ctx, img.SiteUlid, img.ImageUlid); err != nil {
@@ -399,7 +396,7 @@ func (s *Service) DeleteImage(ctx context.Context, siteUlid, imageUlid string) (
 // original may have been processed before the image became single, or after it stopped)
 // The row is the source of truth, so a crop that can't be removed is only wasted space: it's logged.
 func (s *Service) removeImageFiles(ctx context.Context, original string) {
-	key, ok := s.images.Key(original)
+	key, ok := s.imageKey(original)
 	if !ok {
 		s.log.Warn("media: not removing an image its storage doesn't hold", "image", original)
 		return

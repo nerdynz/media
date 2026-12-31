@@ -23,9 +23,20 @@ type Size struct {
 	Width int
 }
 
-// webpQuality is the lossy quality crops are written at. Photos at 80 look the same as the original
-// at a fraction of the size; lossless webp came out bigger than the jpeg it was cut from.
+// webpQuality is the lossy quality photos (jpeg originals) are cropped at: at 80 they look the same
+// as the original at a fraction of the size, and lossless came out bigger than the jpeg it was cut
+// from. png and gif originals are screenshots, logos and line art, which lossy blurs, so they're
+// cropped lossless instead (usually smaller than the png anyway).
 const webpQuality = 80
+
+// isLossless is whether an original's crops are written lossless, by its extension
+func isLossless(original string) bool {
+	switch strings.ToLower(path.Ext(original)) {
+	case ".png", ".gif":
+		return true
+	}
+	return false
+}
 
 // Sizes are the crops written beside every original as <name>_<size>.webp. A crop is never
 // scaled up, so a small original gives smaller files than these widths.
@@ -37,7 +48,7 @@ var Sizes = []Size{
 	{"fullhd", 2440},
 }
 
-// SingleSize is the one crop written for a single image (Image.IsSingle), wide enough for a column of
+// SingleSize is the one crop written for an App image (Image.IsSingle), wide enough for a column of
 // text on a retina screen
 var SingleSize = Size{"single", 1600}
 
@@ -66,7 +77,7 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	if err != nil {
 		return fmt.Errorf("loading image: %w", err)
 	}
-	key, ok := s.images.Key(img.Image)
+	key, ok := s.imageKey(img.Image)
 	if !ok {
 		return fmt.Errorf("%s isn't in the image storage", img.Image)
 	}
@@ -79,7 +90,7 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	if err != nil {
 		return fmt.Errorf("decoding %s: %w", img.Image, err)
 	}
-	if err := s.writeCrops(ctx, src, img, strings.TrimSuffix(key, path.Ext(key))); err != nil {
+	if err := s.writeCrops(ctx, src, img, strings.TrimSuffix(key, path.Ext(key)), isLossless(key)); err != nil {
 		return err
 	}
 	// only if nobody recropped while this ran, otherwise their job marks it
@@ -89,7 +100,7 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 }
 
 // writeCrops puts each of img's sizes beside its original, whose key without the extension is base
-func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, base string) error {
+func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, base string, lossless bool) error {
 	crop := cropRect(img, src.Bounds())
 	for _, sz := range img.sizes() {
 		w := min(sz.Width, crop.Dx())
@@ -98,7 +109,7 @@ func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, b
 		draw.CatmullRom.Scale(dst, dst.Rect, src, crop, draw.Src, nil)
 
 		var buf bytes.Buffer
-		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Method: webp.DefaultMethod}); err != nil {
+		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Lossless: lossless, Method: webp.DefaultMethod}); err != nil {
 			return fmt.Errorf("encoding %s: %w", sz.Name, err)
 		}
 		if err := s.images.Put(ctx, cropKey(base, sz), &buf, "image/webp"); err != nil {

@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/cschleiden/go-workflows/backend"
 	"github.com/cschleiden/go-workflows/client"
@@ -32,8 +36,24 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// Kind is what an app's images are for, which decides how they're served and processed
+type Kind int
+
+const (
+	// Website images are public and end up on pages for anyone (and search engines): served
+	// straight from storage (or its CDN), and cropped in the background to every size in Sizes for
+	// srcset. scribe, nerdy.
+	Website Kind = iota
+	// App images are for an app behind a login: only served to the site they belong to, through
+	// ImageServer, and given one compressed crop (SingleSize) before the upload answers. cliq.
+	App
+)
+
 type Config struct {
 	DB DB
+
+	// Kind is Website unless set
+	Kind Kind
 
 	// Site returns the site a request belongs to, or an error when the request isn't allowed to
 	// touch uploads (not logged in, etc), which is answered with a 401. Every query and every
@@ -43,10 +63,11 @@ type Config struct {
 	// RoutePrefix goes in front of every route, e.g. "/api" gives /api/image. Default "".
 	RoutePrefix string
 
-	// Images is where images and their processed crops are stored, and served publicly from. Default
-	// a Disk at ImageRoot, served at ImagePath via ImageServer: defaults "./uploads/images" and
-	// "/uploads/images". Set it for a CDN (S3, Bunny); ImageRoot and ImagePath are ignored then.
-	Images    PublicStorage
+	// Images is where images and their processed crops are stored. Default a Disk at ImageRoot,
+	// "./uploads/images". Set it for S3, Bunny etc. ImagePath is the URL ImageServer serves them
+	// at, "/uploads/images": always for App images, and for Website images unless Images is a
+	// PublicStorage, which serves them from its own URLs (a CDN).
+	Images    Storage
 	ImageRoot string
 	ImagePath string
 
@@ -75,7 +96,7 @@ type Config struct {
 type Service struct {
 	cfg       Config
 	db        DB
-	images    PublicStorage
+	images    Storage
 	files     Storage
 	log       *slog.Logger
 	wfc       *client.Client
@@ -111,7 +132,7 @@ func New(cfg Config) (*Service, error) {
 
 	s := &Service{cfg: cfg, db: cfg.DB, images: cfg.Images, files: cfg.Files, log: cfg.Logger, fileTypes: map[string]bool{}}
 	if s.images == nil {
-		s.images = &Disk{Root: cfg.ImageRoot, URLPath: cfg.ImagePath}
+		s.images = &Disk{Root: cfg.ImageRoot}
 	}
 	if s.files == nil {
 		s.files = &Disk{Root: cfg.FileRoot}
@@ -158,23 +179,87 @@ func Mount[R any](s *Service, register func(method, path string, h http.Handler)
 	}
 }
 
-// ImagePath is the public URL images are served from, for mounting ImageServer. "" when Images
-// isn't a Disk: a CDN serves them itself.
+// ImagePath is the URL ImageServer serves images at, for mounting it. "" when Website images are
+// on a PublicStorage other than Disk: its CDN serves them.
 func (s *Service) ImagePath() string {
-	if d, ok := s.images.(*Disk); ok {
-		return d.URLPath
+	if s.cdn() != nil {
+		return ""
 	}
-	return ""
+	return s.cfg.ImagePath
 }
 
-// ImageServer serves images stored on disk; mount it at ImagePath + "/". Images are public (they
-// end up on websites), which is why /image only accepts files that decode as images. Not found for
-// everything when Images isn't a Disk.
-func (s *Service) ImageServer() http.Handler {
-	if d, ok := s.images.(*Disk); ok {
-		return d.Server()
+// cdn is the storage serving Website images from its own URLs, nil when ImageServer serves them
+func (s *Service) cdn() PublicStorage {
+	if s.cfg.Kind != Website {
+		return nil
 	}
-	return http.NotFoundHandler()
+	ps, _ := s.images.(PublicStorage)
+	return ps
+}
+
+// imageURL is where the image at key is served: ImagePath, or a CDN's own URL
+func (s *Service) imageURL(key string) string {
+	if cdn := s.cdn(); cdn != nil {
+		return cdn.URL(key)
+	}
+	return s.cfg.ImagePath + "/" + key
+}
+
+// imageKey is imageURL backwards. Records saved before media (e.g. scribe's "/static/foo.jpg")
+// resolve the same way, as long as ImagePath matches.
+func (s *Service) imageKey(url string) (string, bool) {
+	if cdn := s.cdn(); cdn != nil {
+		return cdn.Key(url)
+	}
+	return strings.CutPrefix(url, s.cfg.ImagePath+"/")
+}
+
+// ImageServer serves images at ImagePath; mount it at ImagePath + "/". Website images on Disk are
+// public static files (they end up on pages, which is why /image only accepts files that decode as
+// images). App images are only served to a request whose site (Config.Site) is the one in their
+// path, from any Storage. Not found for everything when a CDN serves the images.
+func (s *Service) ImageServer() http.Handler {
+	if s.cfg.Kind == Website {
+		if d, ok := s.images.(*Disk); ok {
+			return http.StripPrefix(s.cfg.ImagePath+"/", d.Server())
+		}
+		if s.cdn() != nil {
+			return http.NotFoundHandler()
+		}
+	}
+	return http.HandlerFunc(s.serveImage)
+}
+
+// serveImage streams an image (or crop) from storage to the site it belongs to: its key starts with
+// the site's folder
+func (s *Service) serveImage(w http.ResponseWriter, r *http.Request) {
+	siteUlid, ok := s.site(w, r)
+	if !ok {
+		return
+	}
+	key, ok := s.imageKey(r.URL.Path)
+	if !ok || !strings.HasPrefix(key, siteUlid+"/") {
+		http.NotFound(w, r)
+		return
+	}
+	rc, err := s.images.Open(r.Context(), key)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer rc.Close()
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// every upload gets a fresh name and crops are versioned (?v=), so a url never changes what it shows
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if ct := mime.TypeByExtension(path.Ext(key)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if rs, ok := rc.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, "", time.Time{}, rs)
+		return
+	}
+	io.Copy(w, rc)
 }
 
 var (

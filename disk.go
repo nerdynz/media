@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -10,11 +11,9 @@ import (
 	"strings"
 )
 
-// Disk is Storage on the local filesystem, under Root. Set URLPath to serve it as PublicStorage:
-// Server serves Root at URLPath, which is how images are served unless they're on a CDN.
+// Disk is Storage on the local filesystem, under Root
 type Disk struct {
-	Root    string
-	URLPath string // e.g. "/uploads/images", no trailing slash
+	Root string
 }
 
 func (d *Disk) path(key string) (string, error) { return within(d.Root, key) }
@@ -44,13 +43,21 @@ func (d *Disk) Put(_ context.Context, key string, r io.Reader, _ string) error {
 	return os.Rename(tmp.Name(), dest)
 }
 
-// Open gives an *os.File, so downloads can answer range requests
+// Open gives an *os.File, so downloads can answer range requests. A folder isn't a key.
 func (d *Disk) Open(_ context.Context, key string) (io.ReadCloser, error) {
 	p, err := d.path(key)
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || st.IsDir() {
+		f.Close()
+		return nil, &fs.PathError{Op: "open", Path: key, Err: fs.ErrNotExist}
+	}
+	return f, nil
 }
 
 // Delete also removes a key's folder once it's empty (a file's own folder), but never Root
@@ -71,19 +78,12 @@ func (d *Disk) Delete(_ context.Context, keys ...string) error {
 	return nil
 }
 
-func (d *Disk) URL(key string) string { return d.URLPath + "/" + key }
-
-// Key also resolves records saved before media (e.g. scribe's "/static/foo.jpg") as long as URLPath matches
-func (d *Disk) Key(url string) (string, bool) {
-	return strings.CutPrefix(url, d.URLPath+"/")
-}
-
-// Server serves Root; mount it at URLPath + "/". It never lists folders.
+// Server serves Root as public static files, with paths relative to it. It never lists folders.
 func (d *Disk) Server() http.Handler {
-	fs := http.StripPrefix(d.URLPath+"/", http.FileServer(noDirs{http.Dir(d.Root)}))
+	files := http.FileServer(noDirs{http.Dir(d.Root)})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		fs.ServeHTTP(w, r)
+		files.ServeHTTP(w, r)
 	})
 }
 
@@ -97,7 +97,8 @@ func (n noDirs) Open(name string) (http.File, error) {
 	}
 	if st, err := f.Stat(); err == nil && st.IsDir() {
 		f.Close()
-		return nil, errNotFound
+		// fs.ErrNotExist, not errNotFound: http.FileServer only answers 404 for the standard one
+		return nil, fs.ErrNotExist
 	}
 	return f, nil
 }

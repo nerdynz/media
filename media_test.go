@@ -48,8 +48,8 @@ func TestWriteCropsNeverUpscales(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
-	s := &Service{images: &Disk{Root: root, URLPath: "/uploads/images"}}
-	if err := s.writeCrops(context.Background(), src, &Image{}, "pic"); err != nil {
+	s := &Service{images: &Disk{Root: root}}
+	if err := s.writeCrops(context.Background(), src, &Image{}, "pic", false); err != nil {
 		t.Fatal(err)
 	}
 	for _, sz := range Sizes {
@@ -83,13 +83,13 @@ func TestWithin(t *testing.T) {
 	}
 }
 
-func TestDiskKeyKeepsLegacyPaths(t *testing.T) {
-	d := &Disk{Root: "./static", URLPath: "/static"}
-	if key, ok := d.Key("/static/old-upload.jpg"); !ok || key != "old-upload.jpg" {
+func TestImageKeyKeepsLegacyPaths(t *testing.T) {
+	s := &Service{cfg: Config{ImagePath: "/static"}, images: &Disk{Root: "./static"}}
+	if key, ok := s.imageKey("/static/old-upload.jpg"); !ok || key != "old-upload.jpg" {
 		t.Fatalf("got %q %v", key, ok)
 	}
-	if _, ok := d.Key("/elsewhere/x.jpg"); ok {
-		t.Fatal("expected a url outside URLPath to be refused")
+	if _, ok := s.imageKey("/elsewhere/x.jpg"); ok {
+		t.Fatal("expected a url outside ImagePath to be refused")
 	}
 }
 

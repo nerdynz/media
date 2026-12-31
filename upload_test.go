@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"io"
@@ -117,8 +118,14 @@ const testSite = "01HZY0000000000000000000AA"
 
 func newUploadService(t *testing.T) (*Service, *memDB) {
 	t.Helper()
+	return newKindService(t, Website)
+}
+
+func newKindService(t *testing.T, kind Kind) (*Service, *memDB) {
+	t.Helper()
 	db := &memDB{}
 	s, err := New(Config{
+		Kind:      kind,
 		DB:        db,
 		Site:      func(*http.Request) (string, error) { return testSite, nil },
 		ImageRoot: t.TempDir(),
@@ -237,10 +244,10 @@ func TestANewImageWithNoCropUsesTheWholeFile(t *testing.T) {
 	}
 }
 
-// a single image is processed before the upload answers: one webp, no bigger than SingleSize, and none of Sizes
-func TestASingleImageGetsOneCompressedCrop(t *testing.T) {
-	s, _ := newUploadService(t)
-	img := post(t, s, pngBytes(t, 2000, 1000), map[string]string{"single": "true"})
+// an App image is processed before the upload answers: one webp, no bigger than SingleSize, and none of Sizes
+func TestAnAppImageGetsOneCompressedCrop(t *testing.T) {
+	s, _ := newKindService(t, App)
+	img := post(t, s, pngBytes(t, 2000, 1000), nil)
 	if !img.IsSingle || !img.IsProcessed {
 		t.Fatalf("isSingle = %v, isProcessed = %v, want both true in the upload's answer", img.IsSingle, img.IsProcessed)
 	}
@@ -248,7 +255,7 @@ func TestASingleImageGetsOneCompressedCrop(t *testing.T) {
 		t.Fatalf("sizes = %v, want only %q", img.Sizes, SingleSize.Name)
 	}
 
-	key, ok := s.images.Key(img.Image)
+	key, ok := s.imageKey(img.Image)
 	if !ok {
 		t.Fatalf("%s isn't in the image storage", img.Image)
 	}
@@ -273,13 +280,16 @@ func TestASingleImageGetsOneCompressedCrop(t *testing.T) {
 	}
 }
 
-// a recrop that doesn't say leaves the image single
-func TestRecroppingASingleImageKeepsItSingle(t *testing.T) {
+// a website image gets every size, and isn't single
+func TestAWebsiteImageGetsEverySize(t *testing.T) {
 	s, db := newUploadService(t)
-	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"single": "true"})
-	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "-30", "y": "-40", "scale": "1", "cropWidth": "200", "cropHeight": "100"})
-	if !db.get().IsSingle {
-		t.Error("the recrop made it an image with every size")
+	post(t, s, pngBytes(t, 800, 600), nil)
+	got := db.get()
+	if got.IsSingle {
+		t.Error("a website image was saved single")
+	}
+	if got.withSizes(); len(got.Sizes) != len(Sizes) {
+		t.Errorf("sizes = %v, want all of Sizes", got.Sizes)
 	}
 }
 
@@ -332,8 +342,8 @@ func (m *memStorage) has(key string) bool {
 	return ok
 }
 
-// an image on another storage is saved, processed and deleted there, with its url from that storage
-func TestImagesOnAnotherStorage(t *testing.T) {
+// website images on a cdn are saved, processed and deleted there, and linked to at its own urls
+func TestWebsiteImagesOnACdn(t *testing.T) {
 	store := &memStorage{}
 	s, err := New(Config{
 		DB:     &memDB{},
@@ -343,24 +353,143 @@ func TestImagesOnAnotherStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	img := post(t, s, pngBytes(t, 400, 300), map[string]string{"single": "true"})
+	img := post(t, s, pngBytes(t, 400, 300), nil)
 	key, ok := store.Key(img.Image)
 	if !ok || !strings.HasPrefix(key, testSite+"/") {
 		t.Fatalf("image = %q, want it on the cdn under the site", img.Image)
 	}
-	single := cropKey(strings.TrimSuffix(key, filepath.Ext(key)), SingleSize)
-	if !store.has(key) || !store.has(single) {
-		t.Fatalf("storage holds %v, want the original and its single crop", store.objs)
-	}
-	if !strings.HasPrefix(img.Sizes[SingleSize.Name], "https://cdn.example.com/") {
-		t.Errorf("single url = %q", img.Sizes[SingleSize.Name])
+	mobile := cropKey(strings.TrimSuffix(key, filepath.Ext(key)), Sizes[0])
+	if !store.has(key) || !store.has(mobile) {
+		t.Fatalf("storage holds %v, want the original and its crops", store.objs)
 	}
 	if s.ImagePath() != "" {
 		t.Errorf("ImagePath = %q, want none for a cdn", s.ImagePath())
 	}
 
 	s.removeImageFiles(context.Background(), img.Image)
-	if store.has(key) || store.has(single) {
+	if store.has(key) || store.has(mobile) {
 		t.Errorf("deleting left %v behind", store.objs)
+	}
+}
+
+// app images on a cdn storage never get its urls: they're served by the app, to their own site
+func TestAppImagesOnACdnStayPrivate(t *testing.T) {
+	store := &memStorage{}
+	s, err := New(Config{
+		Kind:   App,
+		DB:     &memDB{},
+		Site:   func(*http.Request) (string, error) { return testSite, nil },
+		Images: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := post(t, s, pngBytes(t, 400, 300), nil)
+	if !strings.HasPrefix(img.Image, "/uploads/images/"+testSite+"/") {
+		t.Fatalf("image = %q, want the app's own path", img.Image)
+	}
+	rec := httptest.NewRecorder()
+	s.ImageServer().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, img.Sizes[SingleSize.Name], nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Errorf("GET single crop: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+}
+
+// app images only go to a request from their own site
+func TestAppImagesAreOnlyServedToTheirSite(t *testing.T) {
+	db := &memDB{}
+	s, err := New(Config{
+		Kind: App,
+		DB:   db,
+		Site: func(r *http.Request) (string, error) {
+			if site := r.Header.Get("X-Site"); site != "" {
+				return site, nil
+			}
+			return "", errors.New("not logged in")
+		},
+		ImageRoot: t.TempDir(),
+		FileRoot:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, _ := form.CreateFormFile("file", "x.png")
+	part.Write(pngBytes(t, 64, 64))
+	form.Close()
+	req := httptest.NewRequest(http.MethodPost, "/image", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.Header.Set("X-Site", testSite)
+	rec := httptest.NewRecorder()
+	s.uploadImage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	var img Image
+	json.Unmarshal(rec.Body.Bytes(), &img)
+
+	for _, tc := range []struct {
+		site string
+		want int
+	}{{testSite, http.StatusOK}, {"01HZY0000000000000000000BB", http.StatusNotFound}, {"", http.StatusUnauthorized}} {
+		for _, url := range []string{img.Image, img.Sizes[SingleSize.Name]} {
+			req := httptest.NewRequest(http.MethodGet, url, nil)
+			if tc.site != "" {
+				req.Header.Set("X-Site", tc.site)
+			}
+			rec := httptest.NewRecorder()
+			s.ImageServer().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("site %q GET %s: %d, want %d", tc.site, url, rec.Code, tc.want)
+			}
+		}
+	}
+	// the site's folder itself isn't an image
+	req = httptest.NewRequest(http.MethodGet, "/uploads/images/"+testSite+"/", nil)
+	req.Header.Set("X-Site", testSite)
+	rec = httptest.NewRecorder()
+	s.ImageServer().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET the site folder: %d, want 404", rec.Code)
+	}
+}
+
+// png originals (screenshots, logos) are cropped lossless, jpegs (photos) lossy
+func TestPngCropsAreLossless(t *testing.T) {
+	s, _ := newKindService(t, App)
+	img := post(t, s, pngBytes(t, 300, 200), nil)
+	key, _ := s.imageKey(img.Image)
+	crop, err := os.ReadFile(filepath.Join(s.images.(*Disk).Root, cropKey(strings.TrimSuffix(key, filepath.Ext(key)), SingleSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a webp's first chunk says which: VP8L is lossless, "VP8 " lossy
+	if len(crop) < 16 || string(crop[12:16]) != "VP8L" {
+		t.Errorf("png crop chunk = %q, want VP8L (lossless)", crop[12:16])
+	}
+	if !isLossless("a/b.PNG") || !isLossless("a/b.gif") || isLossless("a/b.jpg") || isLossless("a/b.webp") {
+		t.Error("isLossless picked the wrong originals")
+	}
+}
+
+// website images on disk stay public static files: no session needed, folders not listed
+func TestWebsiteImagesOnDiskArePublic(t *testing.T) {
+	s, _ := newUploadService(t)
+	img := post(t, s, pngBytes(t, 64, 64), nil)
+	noSite, err := New(Config{
+		DB:        &memDB{},
+		Site:      func(*http.Request) (string, error) { return "", errors.New("not logged in") },
+		ImageRoot: s.images.(*Disk).Root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for url, want := range map[string]int{img.Image: http.StatusOK, "/uploads/images/" + testSite + "/": http.StatusNotFound} {
+		rec := httptest.NewRecorder()
+		noSite.ImageServer().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != want {
+			t.Errorf("GET %s with no session: %d, want %d", url, rec.Code, want)
+		}
 	}
 }

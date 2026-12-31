@@ -26,8 +26,8 @@ type Storage interface {
 	Delete(ctx context.Context, keys ...string) error
 }
 
-// PublicStorage holds images, which are public: pages link straight to them, from the app (Disk)
-// or a CDN.
+// PublicStorage is a Storage that serves what it holds from its own URLs, a CDN. Website images on
+// one are linked to there; App images never are, they only go out through ImageServer.
 type PublicStorage interface {
 	Storage
 	// URL is where key is served from, e.g. /uploads/images/<key> or https://cdn.example.com/<key>.

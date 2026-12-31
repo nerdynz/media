@@ -6,6 +6,23 @@ uploads. The server side is this module, `github.com/nerdynz/media`. The browser
 components for templ/htmx pages. Don't write per-app upload handlers. If something's missing, add
 it here so every app gets it.
 
+## Website and App images
+
+What an app's images are for is `Config.Kind`, and it decides how they're served and processed:
+
+|            | `media.Website` (the default): scribe, nerdy | `media.App`: cliq                                  |
+|------------|----------------------------------------------|----------------------------------------------------|
+| Who sees them | Anyone, search engines included           | The logged in site they belong to, nobody else     |
+| Served     | Static files at `ImagePath`, or a CDN's own URLs | Only through `ImageServer`, which checks `Config.Site` against the site folder in the path: 401 with no session, 404 for another site's |
+| Processing | Five sizes for `srcset`, in the background   | One crop, `single`, made before the upload answers |
+
+Crops are WebP. JPEG originals (photos) are written lossy at quality 80. PNG and GIF originals
+(screenshots, logos, line art, which lossy blurs) are written lossless, usually still smaller than
+the PNG.
+
+An App's images are behind its login, so they can't go anywhere a login can't follow: an email
+body, for one. Attach them instead.
+
 ## Images vs files
 
 |                 | Images (`/image`)                                   | Files (`/file`)                                 |
@@ -14,12 +31,13 @@ it here so every app gets it.
 | Accepted        | jpeg, png, gif, webp that actually decode           | `DefaultFileExtensions` (configurable)          |
 | Max size        | 20MB (`MaxImageBytes`)                              | 50MB (`MaxFileBytes`)                           |
 | Stored at       | `ImageRoot/<site>/<ulid>.<ext>`                     | `FileRoot/<site>/<ulid>/<filename>`             |
-| Served          | Publicly, as static files at `ImagePath`            | Only through `GET /file/:ulid/download` (auth)  |
-| Processing      | Cropped to five WebP sizes, or one when `single`    | None; sha256 recorded                           |
+| Served          | By `Kind`, see above                                | Only through `GET /file/:ulid/download` (auth)  |
+| Processing      | Cropped to WebP, by `Kind`                          | None; sha256 recorded                           |
 | Table           | `image`                                             | `file`                                          |
 
-An image is public once uploaded, because pages link to it straight off its storage. Anything a customer
-wouldn't want on the open web is a file, even if it's a jpeg.
+A Website image is public once uploaded, because pages link to it straight off its storage.
+Anything a customer wouldn't want on the open web is a file there, even if it's a jpeg. An App's
+images are as private as its files.
 
 SVG is accepted as a file, never as an image: it can carry script, and images are served from the
 app's own origin.
@@ -55,12 +73,11 @@ another site's, `413` too big, `415` wrong type, `500` everything else (logged).
 | `scale`         | The cropper shows the image at `scale` times natural size.                           |
 | `x`, `y`        | The image's offset inside the crop frame, in displayed pixels (negative once panned). |
 | `cropWidth`, `cropHeight` | The crop frame, in displayed pixels.                                       |
-| `single`        | `true` for one compressed crop instead of five sizes, e.g. an image in rich text. Left out, an existing image keeps what it was. |
 
 Every crop field is optional. Leave them out, e.g. from a plain `<input type="file">` form, and the
-whole image is used. Each save sets `isProcessed` to false and queues processing. A single image
+whole image is used. Each save sets `isProcessed` to false and queues processing. An App's image
 is processed before the answer instead, so its JSON already has `isProcessed: true` and the
-compressed `sizes.single`. Put that url, not `image`, in whatever you save.
+compressed `sizes.single`. Put that url, not `image`, in whatever you save (rich text, say).
 
 ### Image JSON
 
@@ -83,7 +100,8 @@ compressed `sizes.single`. Put that url, not `image`, in whatever you save.
 ```
 
 `sizes` only appears once processing has finished. Until then, show `image`, the original. A
-single image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY..._single.webp?v=..." }`.
+App image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY..._single.webp?v=..." }`, and its
+`isSingle` is true.
 
 ### File JSON
 
@@ -114,8 +132,8 @@ origin.
 
 ## Image sizes
 
-Processing crops the original to the stored frame, then writes one lossy WebP (quality 80) per size beside it as
-`<original name>_<size>.webp`:
+Processing crops the original to the stored frame, then writes one WebP per size beside it as
+`<original name>_<size>.webp` (lossy or lossless by the original, see above):
 
 | Size         | Width |
 |--------------|-------|
@@ -125,7 +143,7 @@ Processing crops the original to the stored frame, then writes one lossy WebP (q
 | `widescreen` | 1920  |
 | `fullhd`     | 2440  |
 
-A single image gets one of these instead, `<original name>_single.webp`, 1600 wide: enough for a
+An App image gets one crop instead of these, `<original name>_single.webp`, 1600 wide: enough for a
 column of text on a retina screen.
 
 A crop is never scaled up, so a small original gives smaller files than these widths. Heights
@@ -153,7 +171,8 @@ img, err := mediaSvc.LoadImage(ctx, siteUlid, block.ImageUlid)
 ```
 
 `URL` falls back to the original until the image is processed, and `Srcset` is empty until then.
-For a single image `URL` gives the one crop whatever size is asked for, and `Srcset` is always empty.
+For an App image (`isSingle`) `URL` gives the one crop whatever size is asked for, and `Srcset` is
+always empty.
 
 From the SPA, use `sizes` from the JSON.
 
@@ -161,6 +180,7 @@ From the SPA, use `sizes` from the JSON.
 
 ```go
 mediaSvc, err := media.New(media.Config{
+	Kind: media.App,                        // behind a login; leave out for a website
 	DB:   store.Pool,                       // anything with pgx's Exec/Query/QueryRow
 	Site: func(r *http.Request) (string, error) {
 		padlock, err := security.New(r)
@@ -177,7 +197,7 @@ mediaSvc, err := media.New(media.Config{
 if err != nil { ... }
 
 media.Mount(mediaSvc, r.Mux.Register)                          // bone / mantra
-r.Mux.Handle(mediaSvc.ImagePath()+"/", mediaSvc.ImageServer()) // public images
+r.Mux.Handle(mediaSvc.ImagePath()+"/", mediaSvc.ImageServer()) // images (skip when ImagePath is "")
 ```
 
 Then:
@@ -197,10 +217,9 @@ Then:
 
 ## Storage
 
-Where the bytes go is `Config.Images` (a `PublicStorage`) and `Config.Files` (a `Storage`). Left
-out, each is a `Disk` built from `ImageRoot` / `ImagePath` and `FileRoot`, which is how every app
-runs today. Another backend (S3, Bunny storage behind its CDN) only has to put, open and delete by
-key:
+Where the bytes go is `Config.Images` and `Config.Files`, each a `Storage`. Left out, each is a
+`Disk` at `ImageRoot` / `FileRoot`, which is how every app runs today. Another backend (S3, Bunny
+storage) only has to put, open and delete by key:
 
 ```go
 type Storage interface {
@@ -221,25 +240,27 @@ Keys are relative and slash separated: `<site>/<ulid>.<ext>` for an image (its c
 every key, and keeps every record, size and sha256 itself, so a backend only moves bytes. Every
 image and file still gets its row in `image` / `file` whatever the storage.
 
-- `URL` is what's saved in the image table, so pick a storage's URLs once. Moving to another
+- A Website's images on a `PublicStorage` are linked to at its own `URL`s (the CDN), and
+  `ImagePath` is `""`. Everything else (App images on any storage, Website images on a `Disk` or on
+  a plain `Storage`) is served by `ImageServer` at `ImagePath`, App images to their own site only.
+- An image's URL is what's saved in the image table, so pick a CDN's URLs once. Moving to another
   storage means copying the objects and rewriting `image.image`.
-- `ImageServer` and `ImagePath` only serve a `Disk`. With a CDN, `ImagePath` is `""` and pages
-  link to the CDN directly.
 - Downloads answer range requests when `Open` returns something that seeks (`Disk` does), and
   stream the whole file otherwise.
 - With `Workflows` the processing job can run on any instance once storage isn't local disk.
 
 ### Per-app settings
 
-| App      | `RoutePrefix` | `ImageRoot` / `ImagePath`  | `FileRoot`         | `Queue`    | Migrations   |
-|----------|---------------|----------------------------|--------------------|------------|--------------|
-| scribe   | `""`          | `./static` / `/static`     | `./uploads/files`  | `scribe`   | plain        |
-| skeleton | `""`          | defaults                   | default            | `skeleton` | plain        |
-| cliq     | `/api`        | `./images` / `/images`     | `./uploads/files`  | `cliq`     | partitioned  |
+| App      | `Kind`    | `RoutePrefix` | `ImageRoot` / `ImagePath`  | `FileRoot`         | `Queue`    | Migrations   |
+|----------|-----------|---------------|----------------------------|--------------------|------------|--------------|
+| scribe   | `Website` | `""`          | `./static` / `/static`     | `./uploads/files`  | `scribe`   | plain        |
+| nerdy    | `Website` | `""`          | `./static` / `/static`     | `./uploads/files`  | `nerdy`    | plain        |
+| skeleton | `Website` | `""`          | defaults                   | default            | `skeleton` | plain        |
+| cliq     | `App`     | `/api`        | defaults                   | default            | none       | partitioned  |
 
-scribe and cliq keep their old image folders, so images uploaded before media (scribe's
-`/static/foo.jpg`, cliq's `/images/foo.jpg`) still resolve, crop and delete. New uploads go in a
-per-site subfolder of the same root.
+scribe and nerdy keep their old image folder, so images uploaded before media (`/static/foo.jpg`)
+still resolve, crop and delete. New uploads go in a per-site subfolder of the same root. An App
+only serves images under a site folder, so it has no such legacy images.
 
 ## Front-end components (satchel)
 
