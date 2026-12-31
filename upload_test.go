@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -246,11 +248,12 @@ func TestASingleImageGetsOneCompressedCrop(t *testing.T) {
 		t.Fatalf("sizes = %v, want only %q", img.Sizes, SingleSize.Name)
 	}
 
-	original, err := s.imageDiskPath(img.Image)
-	if err != nil {
-		t.Fatal(err)
+	key, ok := s.images.Key(img.Image)
+	if !ok {
+		t.Fatalf("%s isn't in the image storage", img.Image)
 	}
-	base := strings.TrimSuffix(original, filepath.Ext(original))
+	root := s.images.(*Disk).Root
+	base := filepath.Join(root, strings.TrimSuffix(key, filepath.Ext(key)))
 	f, err := os.Open(base + "_" + SingleSize.Name + ".webp")
 	if err != nil {
 		t.Fatal(err)
@@ -277,5 +280,87 @@ func TestRecroppingASingleImageKeepsItSingle(t *testing.T) {
 	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "-30", "y": "-40", "scale": "1", "cropWidth": "200", "cropHeight": "100"})
 	if !db.get().IsSingle {
 		t.Error("the recrop made it an image with every size")
+	}
+}
+
+// memStorage stands in for a CDN backed storage (S3, Bunny): no disk, absolute urls, no seeking
+type memStorage struct {
+	mu   sync.Mutex
+	objs map[string][]byte
+}
+
+func (m *memStorage) Put(_ context.Context, key string, r io.Reader, _ string) error {
+	b, err := io.ReadAll(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.objs == nil {
+		m.objs = map[string][]byte{}
+	}
+	m.objs[key] = b
+	return err
+}
+
+func (m *memStorage) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objs[key]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
+func (m *memStorage) Delete(_ context.Context, keys ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range keys {
+		delete(m.objs, k)
+	}
+	return nil
+}
+
+func (m *memStorage) URL(key string) string { return "https://cdn.example.com/" + key }
+
+func (m *memStorage) Key(url string) (string, bool) {
+	return strings.CutPrefix(url, "https://cdn.example.com/")
+}
+
+func (m *memStorage) has(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.objs[key]
+	return ok
+}
+
+// an image on another storage is saved, processed and deleted there, with its url from that storage
+func TestImagesOnAnotherStorage(t *testing.T) {
+	store := &memStorage{}
+	s, err := New(Config{
+		DB:     &memDB{},
+		Site:   func(*http.Request) (string, error) { return testSite, nil },
+		Images: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := post(t, s, pngBytes(t, 400, 300), map[string]string{"single": "true"})
+	key, ok := store.Key(img.Image)
+	if !ok || !strings.HasPrefix(key, testSite+"/") {
+		t.Fatalf("image = %q, want it on the cdn under the site", img.Image)
+	}
+	single := cropKey(strings.TrimSuffix(key, filepath.Ext(key)), SingleSize)
+	if !store.has(key) || !store.has(single) {
+		t.Fatalf("storage holds %v, want the original and its single crop", store.objs)
+	}
+	if !strings.HasPrefix(img.Sizes[SingleSize.Name], "https://cdn.example.com/") {
+		t.Errorf("single url = %q", img.Sizes[SingleSize.Name])
+	}
+	if s.ImagePath() != "" {
+		t.Errorf("ImagePath = %q, want none for a cdn", s.ImagePath())
+	}
+
+	s.removeImageFiles(context.Background(), img.Image)
+	if store.has(key) || store.has(single) {
+		t.Errorf("deleting left %v behind", store.objs)
 	}
 }

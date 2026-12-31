@@ -18,7 +18,7 @@ it here so every app gets it.
 | Processing      | Cropped to five WebP sizes, or one when `single`    | None; sha256 recorded                           |
 | Table           | `image`                                             | `file`                                          |
 
-An image is public once uploaded, because pages link to it straight off disk. Anything a customer
+An image is public once uploaded, because pages link to it straight off its storage. Anything a customer
 wouldn't want on the open web is a file, even if it's a jpeg.
 
 SVG is accepted as a file, never as an image: it can carry script, and images are served from the
@@ -189,11 +189,45 @@ Then:
    `migrations/image_is_single.up.sql`, for either shape: media selects the column, so upgrading
    without it breaks every image route.
 2. **Git.** Add the upload folders (`uploads/`) to `.gitignore`.
-3. **Deploys.** Uploads live on disk, so `ImageRoot` and `FileRoot` must be on a persistent volume
-   in production.
+3. **Deploys.** On the default `Disk` storage uploads live on disk, so `ImageRoot` and `FileRoot`
+   must be on a persistent volume in production. See Storage below for putting them elsewhere.
 4. **Front end.** Use satchel's components. They talk to `/image` and `/file` by default; pass `url`
    when `RoutePrefix` is set. When the SPA authenticates with a header rather than a cookie, pass
    it via `headers`.
+
+## Storage
+
+Where the bytes go is `Config.Images` (a `PublicStorage`) and `Config.Files` (a `Storage`). Left
+out, each is a `Disk` built from `ImageRoot` / `ImagePath` and `FileRoot`, which is how every app
+runs today. Another backend (S3, Bunny storage behind its CDN) only has to put, open and delete by
+key:
+
+```go
+type Storage interface {
+	Put(ctx context.Context, key string, r io.Reader, contentType string) error
+	Open(ctx context.Context, key string) (io.ReadCloser, error) // missing key: wraps fs.ErrNotExist
+	Delete(ctx context.Context, keys ...string) error             // missing keys are ignored
+}
+
+type PublicStorage interface {
+	Storage
+	URL(key string) string         // where key is served, e.g. https://cdn.example.com/<key>
+	Key(url string) (string, bool) // URL backwards
+}
+```
+
+Keys are relative and slash separated: `<site>/<ulid>.<ext>` for an image (its crops beside it as
+`<site>/<ulid>_<size>.webp`), `<site>/<file ulid>/<filename>` for a file. media builds and checks
+every key, and keeps every record, size and sha256 itself, so a backend only moves bytes. Every
+image and file still gets its row in `image` / `file` whatever the storage.
+
+- `URL` is what's saved in the image table, so pick a storage's URLs once. Moving to another
+  storage means copying the objects and rewriting `image.image`.
+- `ImageServer` and `ImagePath` only serve a `Disk`. With a CDN, `ImagePath` is `""` and pages
+  link to the CDN directly.
+- Downloads answer range requests when `Open` returns something that seeks (`Disk` does), and
+  stream the whole file otherwise.
+- With `Workflows` the processing job can run on any instance once storage isn't local disk.
 
 ### Per-app settings
 

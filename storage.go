@@ -1,62 +1,62 @@
 package media
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
-	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
 )
 
-// writeAtomic streams r into dest via a temp file in the same folder, so a half written upload
-// never shows up under the real name. Returns the byte count and sha256.
-func writeAtomic(dest string, r io.Reader) (int64, string, error) {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return 0, "", err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".upload-*")
-	if err != nil {
-		return 0, "", err
-	}
-	defer os.Remove(tmp.Name()) // no-op once renamed
-
-	h := sha256.New()
-	n, err := io.Copy(tmp, io.TeeReader(r, h))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return 0, "", err
-	}
-	if err := os.Rename(tmp.Name(), dest); err != nil {
-		return 0, "", err
-	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+// Storage is where uploads' bytes live: Disk by default, or anything else (S3, Bunny storage) that can
+// put, open and delete by key. Keys are relative and slash separated, e.g. "<site>/<ulid>.jpg". media
+// builds every key itself, and every database record, size and sha256 stays in media, so a Storage
+// only moves bytes.
+type Storage interface {
+	// Put stores r under key, replacing whatever was there. It shouldn't leave a half written
+	// object under key if it fails.
+	Put(ctx context.Context, key string, r io.Reader, contentType string) error
+	// Open reads key back. A key that isn't there is an error wrapping fs.ErrNotExist.
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+	// Delete removes the keys that are there and ignores the ones that aren't
+	Delete(ctx context.Context, keys ...string) error
 }
 
-// within joins rel onto root, refusing anything that would land outside it
-func within(root, rel string) (string, error) {
-	root = filepath.Clean(root)
-	p := filepath.Join(root, filepath.FromSlash(path.Clean("/"+rel)))
-	if p != root && !strings.HasPrefix(p, root+string(filepath.Separator)) {
-		return "", errors.New("path escapes its root")
-	}
-	return p, nil
+// PublicStorage holds images, which are public: pages link straight to them, from the app (Disk)
+// or a CDN.
+type PublicStorage interface {
+	Storage
+	// URL is where key is served from, e.g. /uploads/images/<key> or https://cdn.example.com/<key>.
+	// It's what's saved in the image table, so pick it once: changing it later strands existing rows.
+	URL(key string) string
+	// Key is URL backwards. false for a url this storage doesn't serve.
+	Key(url string) (string, bool)
 }
 
-// imageDiskPath maps an image's public URL (Image.Image) back onto ImageRoot. Older records saved
-// before media (e.g. scribe's "/static/foo.jpg") resolve the same way as long as ImagePath matches.
-func (s *Service) imageDiskPath(publicPath string) (string, error) {
-	rel, ok := strings.CutPrefix(publicPath, s.cfg.ImagePath+"/")
-	if !ok {
-		return "", errors.New("image isn't under " + s.cfg.ImagePath)
-	}
-	return within(s.cfg.ImageRoot, rel)
+// hashing counts and hashes what's read through it, for a file's size and sha256
+type hashing struct {
+	r io.Reader
+	h hash.Hash
+	n int64
 }
+
+func newHashing(r io.Reader) *hashing { return &hashing{r: r, h: sha256.New()} }
+
+func (h *hashing) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	h.n += int64(n)
+	h.h.Write(p[:n])
+	return n, err
+}
+
+func (h *hashing) sum() string { return hex.EncodeToString(h.h.Sum(nil)) }
+
+// errEscapes is a key that would land outside a storage's root
+var errEscapes = errors.New("path escapes its root")
 
 // safeFilename keeps a download name readable while making it safe as a single path segment
 func safeFilename(name string) string {
@@ -82,12 +82,4 @@ func safeFilename(name string) string {
 		out = "file"
 	}
 	return out
-}
-
-// removeQuietly deletes files that may already be gone; the row is the source of truth, so a
-// leftover file is only wasted disk
-func removeQuietly(paths ...string) {
-	for _, p := range paths {
-		os.Remove(p)
-	}
 }

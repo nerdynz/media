@@ -1,6 +1,7 @@
 package media
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"net/http"
@@ -46,12 +47,13 @@ func TestWriteCropsNeverUpscales(t *testing.T) {
 			src.Set(x, y, color.RGBA{uint8(x), uint8(y), 0, 255})
 		}
 	}
-	base := filepath.Join(t.TempDir(), "pic")
-	if err := writeCrops(src, &Image{}, base); err != nil {
+	root := t.TempDir()
+	s := &Service{images: &Disk{Root: root, URLPath: "/uploads/images"}}
+	if err := s.writeCrops(context.Background(), src, &Image{}, "pic"); err != nil {
 		t.Fatal(err)
 	}
 	for _, sz := range Sizes {
-		f, err := os.Open(base + "_" + sz.Name + ".webp")
+		f, err := os.Open(filepath.Join(root, cropKey("pic", sz)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,14 +83,36 @@ func TestWithin(t *testing.T) {
 	}
 }
 
-func TestImageDiskPathKeepsLegacyPaths(t *testing.T) {
-	s := &Service{cfg: Config{ImageRoot: "./static", ImagePath: "/static"}}
-	p, err := s.imageDiskPath("/static/old-upload.jpg")
-	if err != nil || p != filepath.Join("static", "old-upload.jpg") {
-		t.Fatalf("got %q %v", p, err)
+func TestDiskKeyKeepsLegacyPaths(t *testing.T) {
+	d := &Disk{Root: "./static", URLPath: "/static"}
+	if key, ok := d.Key("/static/old-upload.jpg"); !ok || key != "old-upload.jpg" {
+		t.Fatalf("got %q %v", key, ok)
 	}
-	if _, err := s.imageDiskPath("/elsewhere/x.jpg"); err == nil {
-		t.Fatal("expected a path outside ImagePath to be refused")
+	if _, ok := d.Key("/elsewhere/x.jpg"); ok {
+		t.Fatal("expected a url outside URLPath to be refused")
+	}
+}
+
+// a file's own folder goes with it, the root never does
+func TestDiskDeleteTidiesFolders(t *testing.T) {
+	root := t.TempDir()
+	d := &Disk{Root: root}
+	ctx := context.Background()
+	if err := d.Put(ctx, "site/01FILE/report.pdf", strings.NewReader("x"), "application/pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Delete(ctx, "site/01FILE/report.pdf", "site/missing.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "site", "01FILE")); !os.IsNotExist(err) {
+		t.Errorf("the file's folder is still there: %v", err)
+	}
+	if err := d.Put(ctx, "top.jpg", strings.NewReader("x"), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	d.Delete(ctx, "top.jpg")
+	if _, err := os.Stat(root); err != nil {
+		t.Errorf("deleting the last file removed the root: %v", err)
 	}
 }
 

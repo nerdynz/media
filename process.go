@@ -6,15 +6,14 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
-	"github.com/gen2brain/webp"
 	"github.com/cschleiden/go-workflows/client"
 	"github.com/cschleiden/go-workflows/worker"
 	"github.com/cschleiden/go-workflows/workflow"
+	"github.com/gen2brain/webp"
 	"github.com/oklog/ulid/v2"
 	"golang.org/x/image/draw"
 )
@@ -67,19 +66,20 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	if err != nil {
 		return fmt.Errorf("loading image: %w", err)
 	}
-	original, err := s.imageDiskPath(img.Image)
+	key, ok := s.images.Key(img.Image)
+	if !ok {
+		return fmt.Errorf("%s isn't in the image storage", img.Image)
+	}
+	rc, err := s.images.Open(ctx, key)
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(original)
-	if err != nil {
-		return err
-	}
-	src, _, err := image.Decode(bytes.NewReader(raw))
+	src, _, err := image.Decode(rc)
+	rc.Close()
 	if err != nil {
 		return fmt.Errorf("decoding %s: %w", img.Image, err)
 	}
-	if err := writeCrops(src, img, strings.TrimSuffix(original, filepath.Ext(original))); err != nil {
+	if err := s.writeCrops(ctx, src, img, strings.TrimSuffix(key, path.Ext(key))); err != nil {
 		return err
 	}
 	// only if nobody recropped while this ran, otherwise their job marks it
@@ -88,7 +88,8 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	return err
 }
 
-func writeCrops(src image.Image, img *Image, base string) error {
+// writeCrops puts each of img's sizes beside its original, whose key without the extension is base
+func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, base string) error {
 	crop := cropRect(img, src.Bounds())
 	for _, sz := range img.sizes() {
 		w := min(sz.Width, crop.Dx())
@@ -100,7 +101,7 @@ func writeCrops(src image.Image, img *Image, base string) error {
 		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Method: webp.DefaultMethod}); err != nil {
 			return fmt.Errorf("encoding %s: %w", sz.Name, err)
 		}
-		if _, _, err := writeAtomic(base+"_"+sz.Name+".webp", &buf); err != nil {
+		if err := s.images.Put(ctx, cropKey(base, sz), &buf, "image/webp"); err != nil {
 			return err
 		}
 	}

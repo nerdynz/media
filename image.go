@@ -163,17 +163,12 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// a fresh name per upload, so a replaced original never comes back out of a browser cache
-		name := ulid.Make().String() + ext
-		dest, err := within(s.cfg.ImageRoot, siteUlid+"/"+name)
-		if err != nil {
+		key := siteUlid + "/" + ulid.Make().String() + ext
+		if err := s.images.Put(ctx, key, file, http.DetectContentType(head)); err != nil {
 			s.serverError(w, "saving image", err)
 			return
 		}
-		if _, _, err := writeAtomic(dest, file); err != nil {
-			s.serverError(w, "saving image", err)
-			return
-		}
-		img.Image = s.cfg.ImagePath + "/" + siteUlid + "/" + name
+		img.Image = s.images.URL(key)
 	case errors.Is(err, http.ErrMissingFile):
 		if img == nil {
 			http.Error(w, "send a file, or the ulid of an image to recrop", http.StatusBadRequest)
@@ -200,7 +195,7 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if oldOriginal != "" && oldOriginal != img.Image {
-		s.removeImageFiles(oldOriginal)
+		s.removeImageFiles(ctx, oldOriginal)
 	}
 
 	// a single image is one encode, so it's done before answering: the caller (rich text) puts the
@@ -396,23 +391,29 @@ func (s *Service) DeleteImage(ctx context.Context, siteUlid, imageUlid string) (
 	if err != nil {
 		return false, err
 	}
-	s.removeImageFiles(original)
+	s.removeImageFiles(ctx, original)
 	return true, nil
 }
 
 // removeImageFiles deletes an original and every crop made from it, of either kind (a replaced
 // original may have been processed before the image became single, or after it stopped)
-func (s *Service) removeImageFiles(original string) {
-	p, err := s.imageDiskPath(original)
-	if err != nil {
-		s.log.Warn("media: not removing image outside the image root", "image", original)
+// The row is the source of truth, so a crop that can't be removed is only wasted space: it's logged.
+func (s *Service) removeImageFiles(ctx context.Context, original string) {
+	key, ok := s.images.Key(original)
+	if !ok {
+		s.log.Warn("media: not removing an image its storage doesn't hold", "image", original)
 		return
 	}
-	paths := []string{p}
-	base := strings.TrimSuffix(p, path.Ext(p))
+	keys := []string{key}
+	base := strings.TrimSuffix(key, path.Ext(key))
 	for _, sz := range Sizes {
-		paths = append(paths, base+"_"+sz.Name+".webp")
+		keys = append(keys, cropKey(base, sz))
 	}
-	paths = append(paths, base+"_"+SingleSize.Name+".webp")
-	removeQuietly(paths...)
+	keys = append(keys, cropKey(base, SingleSize))
+	if err := s.images.Delete(ctx, keys...); err != nil {
+		s.log.Warn("media: removing image files", "image", original, "err", err)
+	}
 }
+
+// cropKey is where a size's crop of the original at base (its key without the extension) is kept
+func cropKey(base string, sz Size) string { return base + "_" + sz.Name + ".webp" }

@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ type File struct {
 	ContentType string `json:"contentType"`
 	Size        int64  `json:"size"`
 	Sha256      string `json:"sha256"`
-	// path is relative to FileRoot
+	// path is its key in the file storage
 	path         string
 	DateCreated  time.Time `json:"dateCreated"`
 	DateModified time.Time `json:"dateModified"`
@@ -88,23 +89,19 @@ func (s *Service) uploadFile(w http.ResponseWriter, r *http.Request) {
 	f.DateModified = f.DateCreated
 	// own folder per file, so the stored name can stay the readable one
 	f.path = siteUlid + "/" + f.FileUlid + "/" + filename
-	dest, err := within(s.cfg.FileRoot, f.path)
-	if err != nil {
+	body := newHashing(file)
+	if err := s.files.Put(ctx, f.path, body, contentType); err != nil {
 		s.serverError(w, "saving file", err)
 		return
 	}
-	if f.Size, f.Sha256, err = writeAtomic(dest, file); err != nil {
-		s.serverError(w, "saving file", err)
-		return
-	}
+	f.Size, f.Sha256 = body.n, body.sum()
 
 	_, err = s.db.Exec(ctx, `
 	INSERT INTO file (file_ulid, site_ulid, filename, path, content_type, size, sha256, date_created, date_modified)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		f.FileUlid, f.SiteUlid, f.Filename, f.path, f.ContentType, f.Size, f.Sha256, f.DateCreated, f.DateModified)
 	if err != nil {
-		removeQuietly(dest)
-		os.Remove(filepath.Dir(dest))
+		s.files.Delete(ctx, f.path)
 		s.serverError(w, "saving file", err)
 		return
 	}
@@ -156,17 +153,12 @@ func (s *Service) downloadFile(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "loading file", err)
 		return
 	}
-	p, err := within(s.cfg.FileRoot, f.path)
-	if err != nil {
-		s.serverError(w, "loading file", err)
-		return
-	}
-	disk, err := os.Open(p)
+	rc, err := s.files.Open(r.Context(), f.path)
 	if err != nil {
 		s.serverError(w, "opening file", err)
 		return
 	}
-	defer disk.Close()
+	defer rc.Close()
 
 	disposition := "attachment"
 	if r.URL.Query().Get("inline") == "1" && inlineTypes[f.ContentType] {
@@ -178,7 +170,13 @@ func (s *Service) downloadFile(w http.ResponseWriter, r *http.Request) {
 	// whatever's in the file, it can't run script against the app's origin
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	http.ServeContent(w, r, "", f.DateModified, disk)
+	// a storage that can seek (Disk) answers range requests, anything else streams it whole
+	if rs, ok := rc.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, "", f.DateModified, rs)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
+	io.Copy(w, rc)
 }
 
 func (s *Service) listFiles(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +251,8 @@ func (s *Service) LoadFile(ctx context.Context, siteUlid, fileUlid string) (*Fil
 	return f, err
 }
 
-// DeleteFile removes the row and the file (and its folder) from disk
+// DeleteFile removes the row and the file from storage. The row is the source of truth, so a file
+// that can't be removed is only wasted space: it's logged.
 func (s *Service) DeleteFile(ctx context.Context, siteUlid, fileUlid string) (bool, error) {
 	var rel string
 	err := s.db.QueryRow(ctx, `DELETE FROM file WHERE site_ulid = $1 AND file_ulid = $2 RETURNING path`, siteUlid, fileUlid).Scan(&rel)
@@ -263,9 +262,8 @@ func (s *Service) DeleteFile(ctx context.Context, siteUlid, fileUlid string) (bo
 	if err != nil {
 		return false, err
 	}
-	if p, err := within(s.cfg.FileRoot, rel); err == nil {
-		removeQuietly(p)
-		os.Remove(filepath.Dir(p))
+	if err := s.files.Delete(ctx, rel); err != nil {
+		s.log.Warn("media: removing file", "file", fileUlid, "err", err)
 	}
 	return true, nil
 }

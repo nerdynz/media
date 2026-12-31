@@ -43,13 +43,16 @@ type Config struct {
 	// RoutePrefix goes in front of every route, e.g. "/api" gives /api/image. Default "".
 	RoutePrefix string
 
-	// ImageRoot is the folder images (and their processed crops) are written to, ImagePath the
-	// public URL it's served from via ImageServer. Defaults "./uploads/images" and "/uploads/images".
+	// Images is where images and their processed crops are stored, and served publicly from. Default
+	// a Disk at ImageRoot, served at ImagePath via ImageServer: defaults "./uploads/images" and
+	// "/uploads/images". Set it for a CDN (S3, Bunny); ImageRoot and ImagePath are ignored then.
+	Images    PublicStorage
 	ImageRoot string
 	ImagePath string
 
-	// FileRoot is the folder files are written to. It's never served directly; files only go out
-	// through the authenticated download route. Default "./uploads/files".
+	// Files is where files are stored. It's never served directly; files only go out through the
+	// authenticated download route. Default a Disk at FileRoot, "./uploads/files".
+	Files    Storage
 	FileRoot string
 
 	MaxImageBytes int64 // default DefaultMaxImageBytes
@@ -72,6 +75,8 @@ type Config struct {
 type Service struct {
 	cfg       Config
 	db        DB
+	images    PublicStorage
+	files     Storage
 	log       *slog.Logger
 	wfc       *client.Client
 	fileTypes map[string]bool
@@ -104,7 +109,13 @@ func New(cfg Config) (*Service, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	s := &Service{cfg: cfg, db: cfg.DB, log: cfg.Logger, fileTypes: map[string]bool{}}
+	s := &Service{cfg: cfg, db: cfg.DB, images: cfg.Images, files: cfg.Files, log: cfg.Logger, fileTypes: map[string]bool{}}
+	if s.images == nil {
+		s.images = &Disk{Root: cfg.ImageRoot, URLPath: cfg.ImagePath}
+	}
+	if s.files == nil {
+		s.files = &Disk{Root: cfg.FileRoot}
+	}
 	for _, ext := range cfg.FileExtensions {
 		s.fileTypes[strings.ToLower(ext)] = true
 	}
@@ -147,32 +158,23 @@ func Mount[R any](s *Service, register func(method, path string, h http.Handler)
 	}
 }
 
-// ImagePath is the public URL images are served from, for mounting ImageServer
-func (s *Service) ImagePath() string { return s.cfg.ImagePath }
-
-// ImageServer serves ImageRoot; mount it at ImagePath + "/". Images are public (they end up on
-// websites), which is why /image only accepts files that decode as images.
-func (s *Service) ImageServer() http.Handler {
-	fs := http.StripPrefix(s.cfg.ImagePath+"/", http.FileServer(noDirs{http.Dir(s.cfg.ImageRoot)}))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		fs.ServeHTTP(w, r)
-	})
+// ImagePath is the public URL images are served from, for mounting ImageServer. "" when Images
+// isn't a Disk: a CDN serves them itself.
+func (s *Service) ImagePath() string {
+	if d, ok := s.images.(*Disk); ok {
+		return d.URLPath
+	}
+	return ""
 }
 
-// noDirs stops http.FileServer listing folders
-type noDirs struct{ fs http.FileSystem }
-
-func (n noDirs) Open(name string) (http.File, error) {
-	f, err := n.fs.Open(name)
-	if err != nil {
-		return nil, err
+// ImageServer serves images stored on disk; mount it at ImagePath + "/". Images are public (they
+// end up on websites), which is why /image only accepts files that decode as images. Not found for
+// everything when Images isn't a Disk.
+func (s *Service) ImageServer() http.Handler {
+	if d, ok := s.images.(*Disk); ok {
+		return d.Server()
 	}
-	if st, err := f.Stat(); err == nil && st.IsDir() {
-		f.Close()
-		return nil, errNotFound
-	}
-	return f, nil
+	return http.NotFoundHandler()
 }
 
 var (

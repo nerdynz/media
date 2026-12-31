@@ -10,5 +10,6 @@ used before.
 - SQL must work on both table shapes: scribe's (primary key `image_ulid`) and cliq's site
   partitioned one (primary key `(image_ulid, site_ulid)`). That's why `saveImage` does
   update-then-insert, not `ON CONFLICT`.
-- Every query is scoped by `site_ulid`, and every disk path goes through `within`.
+- Every query is scoped by `site_ulid`. Bytes only go through `Storage` (`Disk` by default), never
+  `os` calls in the handlers, and every `Disk` path goes through `within`.
 - Images are public and files are private. Don't add a static route for `FileRoot`.
