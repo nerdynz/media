@@ -49,8 +49,8 @@ var Sizes = []Size{
 	{"fullhd", 2440},
 }
 
-// SingleSize is the one crop written for an App image (Image.IsSingle), wide enough for a column of
-// text on a retina screen
+// SingleSize is how wide an App image (Image.IsSingle) is stored at most, enough for a column of text
+// on a retina screen
 var SingleSize = Size{"single", 1600}
 
 func (s *Service) queueProcessing(ctx context.Context, img *Image) {
@@ -77,6 +77,10 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	img, err := s.LoadImage(ctx, siteUlid, imageUlid)
 	if err != nil {
 		return fmt.Errorf("loading image: %w", err)
+	}
+	// made whole when it was uploaded, there's nothing more to do
+	if img.IsSingle {
+		return nil
 	}
 	key, ok := s.imageKey(img.Image)
 	if !ok {
@@ -111,21 +115,35 @@ func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, b
 	var written int64
 	crop := cropRect(img, src.Bounds())
 	for _, sz := range img.sizes() {
-		w := min(sz.Width, crop.Dx())
-		h := max(1, int(math.Round(float64(w)*float64(crop.Dy())/float64(crop.Dx()))))
-		dst := image.NewRGBA(image.Rect(0, 0, w, h))
-		draw.CatmullRom.Scale(dst, dst.Rect, src, crop, draw.Src, nil)
-
-		var buf bytes.Buffer
-		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Lossless: lossless, Method: webp.DefaultMethod}); err != nil {
+		buf, err := encodeCrop(src, crop, sz.Width, lossless)
+		if err != nil {
 			return written, fmt.Errorf("encoding %s: %w", sz.Name, err)
 		}
 		written += int64(buf.Len())
-		if err := s.images.Put(ctx, cropKey(base, sz), &buf, "image/webp"); err != nil {
+		if err := s.images.Put(ctx, cropKey(base, sz), &buf.Buffer, "image/webp"); err != nil {
 			return written, err
 		}
 	}
 	return written, nil
+}
+
+// encoded is a webp, and the size it was drawn at
+type encoded struct {
+	bytes.Buffer
+	bounds image.Rectangle
+}
+
+// encodeCrop draws crop (a rectangle on src) at most width wide, never scaled up, as a webp: lossless
+// for screenshots and line art, lossy at webpQuality for photos
+func encodeCrop(src image.Image, crop image.Rectangle, width int, lossless bool) (*encoded, error) {
+	w := min(width, crop.Dx())
+	h := max(1, int(math.Round(float64(w)*float64(crop.Dy())/float64(crop.Dx()))))
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.CatmullRom.Scale(dst, dst.Rect, src, crop, draw.Src, nil)
+
+	out := &encoded{bounds: dst.Rect}
+	err := webp.Encode(&out.Buffer, dst, webp.Options{Quality: webpQuality, Lossless: lossless, Method: webp.DefaultMethod})
+	return out, err
 }
 
 // cropRect turns the cropper's geometry into a rectangle on the decoded image. The cropper shows

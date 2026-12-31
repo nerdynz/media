@@ -146,10 +146,10 @@ func TestImageURLs(t *testing.T) {
 	}
 }
 
-// a single image has one crop, whatever size is asked for, and no srcset to choose from
+// a single image is its one stored webp, whatever size is asked for, and no srcset to choose from
 func TestSingleImageURLs(t *testing.T) {
-	img := &Image{Image: "/uploads/images/site/01ABC.jpg", DateModified: time.Unix(1700000000, 0), IsProcessed: true, IsSingle: true}
-	if got := img.URL("desktop"); got != "/uploads/images/site/01ABC_single.webp?v=1700000000" {
+	img := &Image{Image: "/uploads/images/site/01ABC.webp", DateModified: time.Unix(1700000000, 0), IsProcessed: true, IsSingle: true}
+	if got := img.URL("desktop"); got != "/uploads/images/site/01ABC.webp?v=1700000000" {
 		t.Errorf("got %q", got)
 	}
 	if got := img.Srcset(); got != "" {

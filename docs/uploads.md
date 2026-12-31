@@ -14,11 +14,15 @@ What an app's images are for is `Config.Kind`, and it decides how they're served
 |------------|----------------------------------------------|----------------------------------------------------|
 | Who sees them | Anyone, search engines included           | The logged in site they belong to, nobody else     |
 | Served     | Static files at `ImagePath`, or a CDN's own URLs | Only through `ImageServer`, which checks `Config.Site` against the site folder in the path: 401 with no session, 404 for another site's |
-| Processing | Five sizes for `srcset`, in the background   | One crop, `single`, made before the upload answers |
+| Stored     | The original, and five sizes for `srcset` made from it in the background | One WebP, cropped and compressed before the upload answers. No original, no other sizes |
 
-Crops are WebP. JPEG originals (photos) are written lossy at quality 80. PNG and GIF originals
+Crops are WebP. JPEG uploads (photos) are written lossy at quality 80. PNG and GIF uploads
 (screenshots, logos, line art, which lossy blurs) are written lossless, usually still smaller than
 the PNG.
+
+An App keeps as little as possible, so its upload is thrown away once it's compressed. A recrop
+works from the stored WebP (so it's of what was kept, and a lossy one loses a little more each time);
+to frame more than was kept, upload the image again.
 
 An App's images are behind its login, so they can't go anywhere a login can't follow: an email
 body, for one. Attach them instead.
@@ -76,8 +80,8 @@ another site's, `413` too big, `415` wrong type, `500` everything else (logged).
 
 Every crop field is optional. Leave them out, e.g. from a plain `<input type="file">` form, and the
 whole image is used. Each save sets `isProcessed` to false and queues processing. An App's image
-is processed before the answer instead, so its JSON already has `isProcessed: true` and the
-compressed `sizes.single`. Put that url, not `image`, in whatever you save (rich text, say).
+is made before the answer instead, so its JSON already has `isProcessed: true`, and `image` is the
+stored WebP, under a fresh name on every save. Its crop fields are reset to that WebP, whole.
 
 ### Image JSON
 
@@ -100,11 +104,12 @@ compressed `sizes.single`. Put that url, not `image`, in whatever you save (rich
 }
 ```
 
-`sizes` only appears once processing has finished. Until then, show `image`, the original. A
-App image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY..._single.webp?v=..." }`, and its
-`isSingle` is true.
+`sizes` only appears once processing has finished. Until then, show `image`, the original. An
+App image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY....webp?v=..." }`, its `image`
+with a version, and its `isSingle` is true.
 
-`size` is every byte stored for the image: the original, plus its crops once processed.
+`size` is every byte stored for the image: a Website's original plus its crops once processed, an
+App's one WebP.
 
 ### File JSON
 
@@ -146,8 +151,8 @@ Processing crops the original to the stored frame, then writes one WebP per size
 | `widescreen` | 1920  |
 | `fullhd`     | 2440  |
 
-An App image gets one crop instead of these, `<original name>_single.webp`, 1600 wide: enough for a
-column of text on a retina screen.
+An App image is stored at most 1600 wide (`SingleSize`) instead: enough for a column of text on a
+retina screen.
 
 A crop is never scaled up, so a small original gives smaller files than these widths. Heights
 follow the crop's aspect ratio. URLs carry `?v=<dateModified>` so a recrop isn't hidden by the

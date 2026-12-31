@@ -2,10 +2,12 @@ package media
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"net/http"
 	"path"
 	"strconv"
@@ -38,8 +40,8 @@ type Image struct {
 	DateCreated    time.Time `json:"dateCreated"`
 	DateModified   time.Time `json:"dateModified"`
 	IsProcessed    bool      `json:"isProcessed"`
-	// IsSingle images got one compressed crop (SingleSize) instead of every size in Sizes: every image
-	// saved by an App, whose kind is recorded here so a change of kind doesn't misread old rows
+	// IsSingle images are stored as one compressed webp (no bigger than SingleSize) and nothing else, no
+	// original: every image saved by an App. Recorded so a change of kind doesn't misread old rows
 	IsSingle bool `json:"isSingle"`
 	// Size is every byte stored for the image: the original, and its crops once processed
 	Size int64 `json:"size"`
@@ -48,14 +50,14 @@ type Image struct {
 }
 
 // URL is the crop for size (see Sizes), or the original when it hasn't been processed yet. A single
-// image has one crop, given for every size. The version query keeps browsers from showing a stale
-// crop after a recrop.
+// (App) image is one stored webp, given for every size. The version query keeps browsers from showing
+// a stale crop after a recrop.
 func (i *Image) URL(size string) string {
 	if !i.IsProcessed || size == "" {
 		return i.Image
 	}
 	if i.IsSingle {
-		size = SingleSize.Name
+		return fmt.Sprintf("%s?v=%d", i.Image, i.DateModified.Unix())
 	}
 	base := strings.TrimSuffix(i.Image, path.Ext(i.Image))
 	return fmt.Sprintf("%s_%s.webp?v=%d", base, size, i.DateModified.Unix())
@@ -130,6 +132,8 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var oldOriginal string
+	// an App image's upload, which is never stored as it is
+	var upload []byte
 	file, header, err := r.FormFile("file")
 	switch {
 	case err == nil:
@@ -163,6 +167,13 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, "reading upload", err)
 			return
 		}
+		if s.cfg.Kind == App {
+			if upload, err = io.ReadAll(file); err != nil {
+				s.serverError(w, "reading upload", err)
+				return
+			}
+			break
+		}
 
 		// a fresh name per upload, so a replaced original never comes back out of a browser cache
 		key := siteUlid + "/" + ulid.Make().String() + ext
@@ -188,9 +199,13 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	img.IsSingle = s.cfg.Kind == App
-	img.IsProcessed = false
 	img.DateModified = time.Now()
+	if s.cfg.Kind == App {
+		s.saveAppImage(ctx, w, img, upload, oldOriginal)
+		return
+	}
+	img.IsSingle = false
+	img.IsProcessed = false
 
 	if err := s.saveImage(ctx, img); err != nil {
 		s.serverError(w, "saving image", err)
@@ -199,24 +214,83 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 	if oldOriginal != "" && oldOriginal != img.Image {
 		s.removeImageFiles(ctx, oldOriginal)
 	}
-
-	// an App image is one encode, so it's done before answering: the caller (rich text) puts the
-	// compressed url straight into what it saves, and the original would otherwise be the only url there is
-	if img.IsSingle {
-		if err := s.ProcessImage(ctx, img.SiteUlid, img.ImageUlid); err != nil {
-			s.serverError(w, "processing image", err)
-			return
-		}
-		if img, err = s.LoadImage(ctx, siteUlid, img.ImageUlid); err != nil {
-			s.serverError(w, "loading image", err)
-			return
-		}
-		writeJSON(w, http.StatusOK, img)
-		return
-	}
 	s.queueProcessing(ctx, img)
 
 	writeJSON(w, http.StatusOK, img)
+}
+
+// saveAppImage crops and compresses an App image in memory and stores only that: one webp, no original
+// and no crops beside it, to keep as little as possible. upload is a new file, or nil to recrop the
+// image as it's stored, so a recrop works from the compressed image and loses a little each time. It's
+// done before answering, so the caller (rich text) can put the url straight into what it saves.
+func (s *Service) saveAppImage(ctx context.Context, w http.ResponseWriter, img *Image, upload []byte, old string) {
+	if upload == nil {
+		key, ok := s.imageKey(img.Image)
+		if !ok {
+			s.serverError(w, "loading image", errors.New(img.Image+" isn't in the image storage"))
+			return
+		}
+		rc, err := s.images.Open(ctx, key)
+		if err != nil {
+			s.serverError(w, "loading image", err)
+			return
+		}
+		upload, err = io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			s.serverError(w, "loading image", err)
+			return
+		}
+		old = img.Image
+	}
+	src, _, err := image.Decode(bytes.NewReader(upload))
+	if err != nil {
+		http.Error(w, "that file isn't a readable image", http.StatusUnsupportedMediaType)
+		return
+	}
+	buf, err := encodeCrop(src, cropRect(img, src.Bounds()), SingleSize.Width, isLosslessImage(upload))
+	if err != nil {
+		s.serverError(w, "compressing image", err)
+		return
+	}
+	bounds := buf.bounds
+	size := int64(buf.Len())
+
+	// a fresh name each time, so a recropped image never comes back out of a browser cache
+	key := img.SiteUlid + "/" + ulid.Make().String() + ".webp"
+	if err := s.images.Put(ctx, key, &buf.Buffer, "image/webp"); err != nil {
+		s.serverError(w, "saving image", err)
+		return
+	}
+	img.Image = s.imageURL(key)
+	// what's stored is the crop: a recrop is of it, whole unless the cropper says otherwise
+	img.OriginalWidth, img.OriginalHeight = float64(bounds.Dx()), float64(bounds.Dy())
+	img.Left, img.Top, img.Scale = 0, 0, 1
+	img.CropWidth, img.CropHeight = img.OriginalWidth, img.OriginalHeight
+	img.Size = size
+	img.IsSingle, img.IsProcessed = true, true
+	if err := s.saveImage(ctx, img); err != nil {
+		s.images.Delete(ctx, key)
+		s.serverError(w, "saving image", err)
+		return
+	}
+	if old != "" && old != img.Image {
+		s.removeImageFiles(ctx, old)
+	}
+	writeJSON(w, http.StatusOK, img.withSizes())
+}
+
+// isLosslessImage is whether an upload is a screenshot, logo or line art (png, gif, lossless webp),
+// which lossy compression blurs, rather than a photo
+func isLosslessImage(raw []byte) bool {
+	switch http.DetectContentType(raw) {
+	case "image/png", "image/gif":
+		return true
+	case "image/webp":
+		// a webp's first chunk says which: VP8L is lossless
+		return len(raw) >= 16 && string(raw[12:16]) == "VP8L"
+	}
+	return false
 }
 
 // cropFromForm reads the cropper's geometry; any field left out keeps a whole-image default

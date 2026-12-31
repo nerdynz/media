@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"io/fs"
@@ -263,24 +264,68 @@ func TestANewImageWithNoCropUsesTheWholeFile(t *testing.T) {
 	}
 }
 
-// an App image is processed before the upload answers: one webp, no bigger than SingleSize, and none of Sizes
-func TestAnAppImageGetsOneCompressedCrop(t *testing.T) {
-	s, _ := newKindService(t, App)
+// an App image is stored as one webp, no wider than SingleSize, and nothing else: no original, no crops
+func TestAnAppImageIsStoredAsOneWebp(t *testing.T) {
+	s, db := newKindService(t, App)
 	img := post(t, s, pngBytes(t, 2000, 1000), nil)
-	if !img.IsSingle || !img.IsProcessed {
-		t.Fatalf("isSingle = %v, isProcessed = %v, want both true in the upload's answer", img.IsSingle, img.IsProcessed)
+	if !img.IsSingle || !img.IsProcessed || !strings.HasSuffix(img.Image, ".webp") {
+		t.Fatalf("image = %q, isSingle = %v, isProcessed = %v", img.Image, img.IsSingle, img.IsProcessed)
 	}
-	if len(img.Sizes) != 1 || img.Sizes[SingleSize.Name] == "" {
-		t.Fatalf("sizes = %v, want only %q", img.Sizes, SingleSize.Name)
-	}
-
-	key, ok := s.imageKey(img.Image)
-	if !ok {
-		t.Fatalf("%s isn't in the image storage", img.Image)
+	if len(img.Sizes) != 1 || !strings.HasPrefix(img.Sizes[SingleSize.Name], img.Image+"?v=") {
+		t.Fatalf("sizes = %v, want only %q, the image itself", img.Sizes, SingleSize.Name)
 	}
 	root := s.images.(*Disk).Root
-	base := filepath.Join(root, strings.TrimSuffix(key, filepath.Ext(key)))
-	f, err := os.Open(base + "_" + SingleSize.Name + ".webp")
+	files := filesUnder(t, root)
+	if len(files) != 1 {
+		t.Fatalf("stored %v, want only the webp", files)
+	}
+	cfg := webpConfig(t, files[0])
+	if cfg.Width != SingleSize.Width || cfg.Height != SingleSize.Width/2 {
+		t.Errorf("stored %dx%d, want %dx%d", cfg.Width, cfg.Height, SingleSize.Width, SingleSize.Width/2)
+	}
+	got := db.get()
+	if got.OriginalWidth != float64(SingleSize.Width) || got.CropWidth != got.OriginalWidth || got.Left != 0 || got.Scale != 1 {
+		t.Errorf("geometry = %+v, want the stored webp whole", cropOf(got))
+	}
+}
+
+// a crop is applied before compressing, and a recrop works from what's stored, replacing it
+func TestRecroppingAnAppImageReplacesItsWebp(t *testing.T) {
+	s, db := newKindService(t, App)
+	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"x": "-100", "y": "-50", "scale": "1", "cropWidth": "400", "cropHeight": "300"})
+	root := s.images.(*Disk).Root
+	if cfg := webpConfig(t, filesUnder(t, root)[0]); cfg.Width != 400 || cfg.Height != 300 {
+		t.Fatalf("cropped upload stored %dx%d, want 400x300", cfg.Width, cfg.Height)
+	}
+
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "0", "y": "0", "scale": "1", "cropWidth": "200", "cropHeight": "100"})
+	files := filesUnder(t, root)
+	if len(files) != 1 {
+		t.Fatalf("after the recrop stored %v, want only the new webp", files)
+	}
+	if got := db.get(); got.Image == first.Image {
+		t.Error("the recrop kept the same url, a browser would show the old one")
+	}
+	if cfg := webpConfig(t, files[0]); cfg.Width != 200 || cfg.Height != 100 {
+		t.Errorf("recrop stored %dx%d, want 200x100", cfg.Width, cfg.Height)
+	}
+}
+
+func filesUnder(t *testing.T, root string) []string {
+	t.Helper()
+	var files []string
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, p)
+		}
+		return err
+	})
+	return files
+}
+
+func webpConfig(t *testing.T, path string) image.Config {
+	t.Helper()
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,14 +334,7 @@ func TestAnAppImageGetsOneCompressedCrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Width != SingleSize.Width || cfg.Height != SingleSize.Width/2 {
-		t.Errorf("single crop is %dx%d, want %dx%d", cfg.Width, cfg.Height, SingleSize.Width, SingleSize.Width/2)
-	}
-	for _, sz := range Sizes {
-		if _, err := os.Stat(base + "_" + sz.Name + ".webp"); err == nil {
-			t.Errorf("a single image got the %s crop too", sz.Name)
-		}
-	}
+	return cfg
 }
 
 // a website image gets every size, and isn't single
@@ -474,20 +512,23 @@ func TestAppImagesAreOnlyServedToTheirSite(t *testing.T) {
 	}
 }
 
-// png originals (screenshots, logos) are cropped lossless, jpegs (photos) lossy
-func TestPngCropsAreLossless(t *testing.T) {
+// png uploads (screenshots, logos) are compressed lossless, jpegs (photos) lossy
+func TestPngUploadsAreLossless(t *testing.T) {
 	s, _ := newKindService(t, App)
-	img := post(t, s, pngBytes(t, 300, 200), nil)
-	key, _ := s.imageKey(img.Image)
-	crop, err := os.ReadFile(filepath.Join(s.images.(*Disk).Root, cropKey(strings.TrimSuffix(key, filepath.Ext(key)), SingleSize)))
+	post(t, s, pngBytes(t, 300, 200), nil)
+	stored, err := os.ReadFile(filesUnder(t, s.images.(*Disk).Root)[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	// a webp's first chunk says which: VP8L is lossless, "VP8 " lossy
-	if len(crop) < 16 || string(crop[12:16]) != "VP8L" {
-		t.Errorf("png crop chunk = %q, want VP8L (lossless)", crop[12:16])
+	if !isLosslessImage(stored) {
+		t.Errorf("png stored as %q, want VP8L (lossless)", stored[12:16])
 	}
-	if !isLossless("a/b.PNG") || !isLossless("a/b.gif") || isLossless("a/b.jpg") || isLossless("a/b.webp") {
+	var jpg bytes.Buffer
+	jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 10, 10)), nil)
+	if !isLosslessImage(pngBytes(t, 4, 4)) || isLosslessImage(jpg.Bytes()) {
+		t.Error("isLosslessImage picked the wrong uploads")
+	}
+	if !isLossless("a/b.PNG") || !isLossless("a/b.gif") || isLossless("a/b.jpg") {
 		t.Error("isLossless picked the wrong originals")
 	}
 }
