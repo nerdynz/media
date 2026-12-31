@@ -92,6 +92,7 @@ compressed `sizes.single`. Put that url, not `image`, in whatever you save (rich
   "dateModified": "2026-11-01T21:04:05.123+13:00",
   "isProcessed": true,
   "isSingle": false,
+  "size": 482113,
   "sizes": {
     "mobile": "/uploads/images/<site>/01JBY..._mobile.webp?v=1793520245",
     "tablet": "...", "desktop": "...", "widescreen": "...", "fullhd": "..."
@@ -102,6 +103,8 @@ compressed `sizes.single`. Put that url, not `image`, in whatever you save (rich
 `sizes` only appears once processing has finished. Until then, show `image`, the original. A
 App image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY..._single.webp?v=..." }`, and its
 `isSingle` is true.
+
+`size` is every byte stored for the image: the original, plus its crops once processed.
 
 ### File JSON
 
@@ -206,14 +209,35 @@ Then:
    `migrations/` with a fresh `<unix time>_create_<table>` name. For databases partitioned by site
    (cliq), use `migrations/partitioned/` instead. `image.up.sql` matches the table scribe already
    has, so it's a no-op there. An app whose image table predates `is_single` (v0.3.0) also needs
-   `migrations/image_is_single.up.sql`, for either shape: media selects the column, so upgrading
-   without it breaks every image route.
+   `migrations/image_is_single.up.sql`, and one from before `size` (v0.6.0) needs
+   `migrations/image_size.up.sql`, for either shape: media selects the columns, so upgrading
+   without them breaks every image route. Then call `Reconcile` (below) to measure the existing
+   images.
 2. **Git.** Add the upload folders (`uploads/`) to `.gitignore`.
 3. **Deploys.** On the default `Disk` storage uploads live on disk, so `ImageRoot` and `FileRoot`
    must be on a persistent volume in production. See Storage below for putting them elsewhere.
 4. **Front end.** Use satchel's components. They talk to `/image` and `/file` by default; pass `url`
    when `RoutePrefix` is set. When the SPA authenticates with a header rather than a cookie, pass
    it via `headers`.
+
+## Usage and Reconcile
+
+`mediaSvc.Usage(ctx, siteUlid)` totals a site's storage from the rows: images (originals and their
+crops) and files, each as a count and bytes. A site's database rows are in its own partitions (in a
+partitioned database like cliq's), so `pg_total_relation_size` over them gives the rest.
+
+`mediaSvc.Reconcile(ctx)` brings older images up to date, every site's. An image of the wrong kind
+for the app (five sizes in an App, from before it was one, or single in a Website) is processed
+again, which also removes its old crops. An image with no `size` is measured from storage without
+being processed again. Each image is only done once, so call it at startup in a goroutine:
+
+```go
+go func() {
+	if err := mediaSvc.Reconcile(context.Background()); err != nil {
+		slog.Warn("media: reconcile", "err", err)
+	}
+}()
+```
 
 ## Storage
 

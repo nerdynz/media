@@ -41,6 +41,8 @@ type Image struct {
 	// IsSingle images got one compressed crop (SingleSize) instead of every size in Sizes: every image
 	// saved by an App, whose kind is recorded here so a change of kind doesn't misread old rows
 	IsSingle bool `json:"isSingle"`
+	// Size is every byte stored for the image: the original, and its crops once processed
+	Size int64 `json:"size"`
 	// Sizes maps size name (mobile ... fullhd, or single) to its crop's URL, once processed
 	Sizes map[string]string `json:"sizes,omitempty"`
 }
@@ -164,11 +166,14 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 
 		// a fresh name per upload, so a replaced original never comes back out of a browser cache
 		key := siteUlid + "/" + ulid.Make().String() + ext
-		if err := s.images.Put(ctx, key, file, http.DetectContentType(head)); err != nil {
+		body := newHashing(file)
+		if err := s.images.Put(ctx, key, body, http.DetectContentType(head)); err != nil {
 			s.serverError(w, "saving image", err)
 			return
 		}
 		img.Image = s.imageURL(key)
+		// the original's, until processing adds the crops
+		img.Size = body.n
 	case errors.Is(err, http.ErrMissingFile):
 		if img == nil {
 			http.Error(w, "send a file, or the ulid of an image to recrop", http.StatusBadRequest)
@@ -319,12 +324,12 @@ func (s *Service) deleteImage(w http.ResponseWriter, r *http.Request) {
 
 const imageSelect = `SELECT image_ulid, coalesce(image, ''), coalesce(original_width, 0), coalesce(original_height, 0),
 	coalesce("top", 0), coalesce("left", 0), coalesce(scale, 1), coalesce(crop_width, 0), coalesce(crop_height, 0),
-	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed, is_single FROM image`
+	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed, is_single, size FROM image`
 
 func scanImage(row pgx.CollectableRow) (*Image, error) {
 	i := &Image{}
 	err := row.Scan(&i.ImageUlid, &i.Image, &i.OriginalWidth, &i.OriginalHeight, &i.Top, &i.Left, &i.Scale,
-		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed, &i.IsSingle)
+		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed, &i.IsSingle, &i.Size)
 	return i.withSizes(), err
 }
 
@@ -363,18 +368,18 @@ func (s *Service) LoadImages(ctx context.Context, siteUlid string, imageUlids []
 func (s *Service) saveImage(ctx context.Context, i *Image) error {
 	tag, err := s.db.Exec(ctx, `
 	UPDATE image SET image = $3, original_width = $4, original_height = $5, "top" = $6, "left" = $7, scale = $8,
-		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12, is_single = $13
+		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12, is_single = $13, size = $14
 	WHERE image_ulid = $1 AND site_ulid = $2`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed, i.IsSingle)
+		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed, i.IsSingle, i.Size)
 	if err != nil || tag.RowsAffected() > 0 {
 		return err
 	}
 	_, err = s.db.Exec(ctx, `
-	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed, is_single)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed, is_single, size)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed, i.IsSingle)
+		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed, i.IsSingle, i.Size)
 	return err
 }
 

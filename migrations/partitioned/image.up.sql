@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS "public"."image" (
     "date_modified" timestamptz DEFAULT now(),
     "is_processed" boolean NOT NULL DEFAULT false,
     "is_single" boolean NOT NULL DEFAULT false,
+    "size" bigint NOT NULL DEFAULT 0,
     PRIMARY KEY ("image_ulid", "site_ulid")
 ) PARTITION BY list(site_ulid);
 

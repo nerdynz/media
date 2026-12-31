@@ -49,7 +49,7 @@ func TestWriteCropsNeverUpscales(t *testing.T) {
 	}
 	root := t.TempDir()
 	s := &Service{images: &Disk{Root: root}}
-	if err := s.writeCrops(context.Background(), src, &Image{}, "pic", false); err != nil {
+	if _, err := s.writeCrops(context.Background(), src, &Image{}, "pic", false); err != nil {
 		t.Fatal(err)
 	}
 	for _, sz := range Sizes {

@@ -43,7 +43,7 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 		m.img.Top, m.img.Left, m.img.Scale = args[5].(float64), args[6].(float64), args[7].(float64)
 		m.img.CropWidth, m.img.CropHeight = args[8].(float64), args[9].(float64)
 		m.img.DateModified, m.img.IsProcessed = args[10].(time.Time), args[11].(bool)
-		m.img.IsSingle = args[12].(bool)
+		m.img.IsSingle, m.img.Size = args[12].(bool), args[13].(int64)
 		return pgconn.NewCommandTag("UPDATE 1"), nil
 	case contains(sql, "INSERT INTO image"):
 		m.img = &Image{
@@ -52,12 +52,20 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 			Top: args[5].(float64), Left: args[6].(float64), Scale: args[7].(float64),
 			CropWidth: args[8].(float64), CropHeight: args[9].(float64),
 			DateCreated: args[10].(time.Time), DateModified: args[11].(time.Time), IsProcessed: args[12].(bool),
-			IsSingle: args[13].(bool),
+			IsSingle: args[13].(bool), Size: args[14].(int64),
 		}
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 	case contains(sql, "SET is_processed = true"):
 		if m.img != nil {
-			m.img.IsProcessed = true
+			m.img.IsProcessed, m.img.Size = true, args[3].(int64)
+		}
+	case contains(sql, "SET is_single ="):
+		if m.img != nil {
+			m.img.IsSingle = args[2].(bool)
+		}
+	case contains(sql, "SET size ="):
+		if m.img != nil {
+			m.img.Size = args[2].(int64)
 		}
 	}
 	return pgconn.NewCommandTag("UPDATE 1"), nil
@@ -75,7 +83,25 @@ func (m *memDB) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error
 	return &memRows{img: &cp}, nil
 }
 
-func (m *memDB) QueryRow(context.Context, string, ...any) pgx.Row { return errRow{} }
+// QueryRow answers Usage's totals: the one image, and no files
+func (m *memDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case contains(sql, "FROM image") && m.img != nil:
+		return totalsRow{1, m.img.Size}
+	case contains(sql, "sum(size)"):
+		return totalsRow{0, 0}
+	}
+	return errRow{}
+}
+
+type totalsRow struct{ count, sum int64 }
+
+func (r totalsRow) Scan(dest ...any) error {
+	*(dest[0].(*int64)), *(dest[1].(*int64)) = r.count, r.sum
+	return nil
+}
 
 func (m *memDB) get() Image {
 	m.mu.Lock()
@@ -111,6 +137,7 @@ func (r *memRows) Scan(dest ...any) error {
 	*(dest[9].(*string)) = i.SiteUlid
 	*(dest[10].(*time.Time)), *(dest[11].(*time.Time)) = i.DateCreated, i.DateModified
 	*(dest[12].(*bool)), *(dest[13].(*bool)) = i.IsProcessed, i.IsSingle
+	*(dest[14].(*int64)) = i.Size
 	return nil
 }
 
@@ -490,6 +517,105 @@ func TestWebsiteImagesOnDiskArePublic(t *testing.T) {
 		noSite.ImageServer().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
 		if rec.Code != want {
 			t.Errorf("GET %s with no session: %d, want %d", url, rec.Code, want)
+		}
+	}
+}
+
+// diskBytes is everything under root, what an image's size should add up to
+func diskBytes(t *testing.T, root string) int64 {
+	t.Helper()
+	var n int64
+	filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			info, _ := d.Info()
+			n += info.Size()
+		}
+		return err
+	})
+	return n
+}
+
+// an image's size is its original and its crops, and Usage adds them up
+func TestImageSizeCountsTheOriginalAndCrops(t *testing.T) {
+	for _, kind := range []Kind{Website, App} {
+		s, db := newKindService(t, kind)
+		post(t, s, pngBytes(t, 1300, 650), nil)
+		root := s.images.(*Disk).Root
+		if got, want := db.get().Size, diskBytes(t, root); got != want || got == 0 {
+			t.Errorf("kind %d: size = %d, want %d on disk", kind, got, want)
+		}
+		u, err := s.Usage(context.Background(), testSite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.Images != 1 || u.ImageBytes != db.get().Size || u.Bytes() != u.ImageBytes {
+			t.Errorf("kind %d: usage = %+v", kind, u)
+		}
+	}
+}
+
+// an image from before media knew sizes, with every size, in what's now an App: Reconcile makes it single,
+// removes its five crops and gives it its size
+func TestReconcileConvertsAnOldImage(t *testing.T) {
+	website, db := newUploadService(t)
+	post(t, website, pngBytes(t, 1300, 650), nil)
+	root := website.images.(*Disk).Root
+	db.mu.Lock()
+	db.img.Size = 0
+	db.mu.Unlock()
+
+	app, err := New(Config{Kind: App, DB: db, Site: website.cfg.Site, ImageRoot: root, FileRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := db.get()
+	if !got.IsSingle {
+		t.Error("still has every size")
+	}
+	key, _ := app.imageKey(got.Image)
+	base := filepath.Join(root, strings.TrimSuffix(key, filepath.Ext(key)))
+	for _, sz := range Sizes {
+		if _, err := os.Stat(base + "_" + sz.Name + ".webp"); err == nil {
+			t.Errorf("the old %s crop is still there", sz.Name)
+		}
+	}
+	if _, err := os.Stat(base + "_" + SingleSize.Name + ".webp"); err != nil {
+		t.Errorf("no single crop: %v", err)
+	}
+	if want := diskBytes(t, root); got.Size != want {
+		t.Errorf("size = %d, want %d on disk", got.Size, want)
+	}
+}
+
+// an image of the right kind with no size is only measured, not processed again
+func TestReconcileMeasuresWithoutReprocessing(t *testing.T) {
+	s, db := newUploadService(t)
+	post(t, s, pngBytes(t, 800, 400), nil)
+	want := db.get().Size
+	db.mu.Lock()
+	db.img.Size = 0
+	db.mu.Unlock()
+	root := s.images.(*Disk).Root
+	before := map[string]time.Time{}
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, _ error) error {
+		if !d.IsDir() {
+			info, _ := d.Info()
+			before[p] = info.ModTime()
+		}
+		return nil
+	})
+	if err := s.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.get().Size; got != want {
+		t.Errorf("size = %d, want %d", got, want)
+	}
+	for p, mod := range before {
+		if info, err := os.Stat(p); err != nil || !info.ModTime().Equal(mod) {
+			t.Errorf("%s was rewritten", p)
 		}
 	}
 }

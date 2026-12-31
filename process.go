@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"path"
 	"strings"
@@ -70,8 +71,8 @@ func (s *Service) queueProcessing(ctx context.Context, img *Image) {
 	}
 }
 
-// ProcessImage writes every size for an image (or the one for a single image) and marks it processed.
-// Safe to rerun.
+// ProcessImage writes every size for an image (or the one for a single image), removes any crops
+// left from the other kind, and marks it processed with its size. Safe to rerun.
 func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) error {
 	img, err := s.LoadImage(ctx, siteUlid, imageUlid)
 	if err != nil {
@@ -85,22 +86,46 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	if err != nil {
 		return err
 	}
-	src, _, err := image.Decode(rc)
+	raw, err := io.ReadAll(rc)
 	rc.Close()
+	if err != nil {
+		return err
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("decoding %s: %w", img.Image, err)
 	}
-	if err := s.writeCrops(ctx, src, img, strings.TrimSuffix(key, path.Ext(key)), isLossless(key)); err != nil {
+	base := strings.TrimSuffix(key, path.Ext(key))
+	crops, err := s.writeCrops(ctx, src, img, base, isLossless(key))
+	if err != nil {
 		return err
 	}
+	// an image that changed kind (single, or every size) still has the old kind's crops
+	if err := s.images.Delete(ctx, staleCropKeys(img, base)...); err != nil {
+		s.log.Warn("media: removing an image's old crops", "image", img.ImageUlid, "err", err)
+	}
 	// only if nobody recropped while this ran, otherwise their job marks it
-	_, err = s.db.Exec(ctx, `UPDATE image SET is_processed = true WHERE site_ulid = $1 AND image_ulid = $2 AND date_modified = $3`,
-		siteUlid, imageUlid, img.DateModified)
+	_, err = s.db.Exec(ctx, `UPDATE image SET is_processed = true, size = $4 WHERE site_ulid = $1 AND image_ulid = $2 AND date_modified = $3`,
+		siteUlid, imageUlid, img.DateModified, int64(len(raw))+crops)
 	return err
 }
 
-// writeCrops puts each of img's sizes beside its original, whose key without the extension is base
-func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, base string, lossless bool) error {
+// staleCropKeys are the crops of the kind img isn't
+func staleCropKeys(img *Image, base string) []string {
+	if !img.IsSingle {
+		return []string{cropKey(base, SingleSize)}
+	}
+	keys := make([]string, 0, len(Sizes))
+	for _, sz := range Sizes {
+		keys = append(keys, cropKey(base, sz))
+	}
+	return keys
+}
+
+// writeCrops puts each of img's sizes beside its original, whose key without the extension is base,
+// and gives the bytes written
+func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, base string, lossless bool) (int64, error) {
+	var written int64
 	crop := cropRect(img, src.Bounds())
 	for _, sz := range img.sizes() {
 		w := min(sz.Width, crop.Dx())
@@ -110,13 +135,14 @@ func (s *Service) writeCrops(ctx context.Context, src image.Image, img *Image, b
 
 		var buf bytes.Buffer
 		if err := webp.Encode(&buf, dst, webp.Options{Quality: webpQuality, Lossless: lossless, Method: webp.DefaultMethod}); err != nil {
-			return fmt.Errorf("encoding %s: %w", sz.Name, err)
+			return written, fmt.Errorf("encoding %s: %w", sz.Name, err)
 		}
+		written += int64(buf.Len())
 		if err := s.images.Put(ctx, cropKey(base, sz), &buf, "image/webp"); err != nil {
-			return err
+			return written, err
 		}
 	}
-	return nil
+	return written, nil
 }
 
 // cropRect turns the cropper's geometry into a rectangle on the decoded image. The cropper shows
