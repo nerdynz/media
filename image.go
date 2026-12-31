@@ -38,15 +38,22 @@ type Image struct {
 	DateCreated    time.Time `json:"dateCreated"`
 	DateModified   time.Time `json:"dateModified"`
 	IsProcessed    bool      `json:"isProcessed"`
-	// Sizes maps size name (mobile ... fullhd) to its crop's URL, once processed
+	// IsSingle images get one compressed crop (SingleSize) instead of every size in Sizes, e.g. an image
+	// dropped into rich text
+	IsSingle bool `json:"isSingle"`
+	// Sizes maps size name (mobile ... fullhd, or single) to its crop's URL, once processed
 	Sizes map[string]string `json:"sizes,omitempty"`
 }
 
-// URL is the crop for size (see Sizes), or the original when it hasn't been processed yet. The
-// version query keeps browsers from showing a stale crop after a recrop.
+// URL is the crop for size (see Sizes), or the original when it hasn't been processed yet. A single
+// image has one crop, given for every size. The version query keeps browsers from showing a stale
+// crop after a recrop.
 func (i *Image) URL(size string) string {
 	if !i.IsProcessed || size == "" {
 		return i.Image
+	}
+	if i.IsSingle {
+		size = SingleSize.Name
 	}
 	base := strings.TrimSuffix(i.Image, path.Ext(i.Image))
 	return fmt.Sprintf("%s_%s.webp?v=%d", base, size, i.DateModified.Unix())
@@ -54,7 +61,7 @@ func (i *Image) URL(size string) string {
 
 // Srcset is ready for <img srcset>, with URL("desktop") as a sensible src
 func (i *Image) Srcset() string {
-	if !i.IsProcessed {
+	if !i.IsProcessed || i.IsSingle {
 		return ""
 	}
 	parts := make([]string, 0, len(Sizes))
@@ -67,11 +74,19 @@ func (i *Image) Srcset() string {
 func (i *Image) withSizes() *Image {
 	if i.IsProcessed {
 		i.Sizes = map[string]string{}
-		for _, sz := range Sizes {
+		for _, sz := range i.sizes() {
 			i.Sizes[sz.Name] = i.URL(sz.Name)
 		}
 	}
 	return i
+}
+
+// sizes are the crops processing writes for this image
+func (i *Image) sizes() []Size {
+	if i.IsSingle {
+		return []Size{SingleSize}
+	}
+	return Sizes
 }
 
 var imageTypes = map[string]string{
@@ -173,6 +188,10 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// left out, an existing image stays as it was
+	if v := r.FormValue("single"); v != "" {
+		img.IsSingle = v == "true" || v == "1"
+	}
 	img.IsProcessed = false
 	img.DateModified = time.Now()
 
@@ -182,6 +201,21 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 	}
 	if oldOriginal != "" && oldOriginal != img.Image {
 		s.removeImageFiles(oldOriginal)
+	}
+
+	// a single image is one encode, so it's done before answering: the caller (rich text) puts the
+	// compressed url straight into what it saves, and the original would otherwise be the only url there is
+	if img.IsSingle {
+		if err := s.ProcessImage(ctx, img.SiteUlid, img.ImageUlid); err != nil {
+			s.serverError(w, "processing image", err)
+			return
+		}
+		if img, err = s.LoadImage(ctx, siteUlid, img.ImageUlid); err != nil {
+			s.serverError(w, "loading image", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, img)
+		return
 	}
 	s.queueProcessing(ctx, img)
 
@@ -293,12 +327,12 @@ func (s *Service) deleteImage(w http.ResponseWriter, r *http.Request) {
 
 const imageSelect = `SELECT image_ulid, coalesce(image, ''), coalesce(original_width, 0), coalesce(original_height, 0),
 	coalesce("top", 0), coalesce("left", 0), coalesce(scale, 1), coalesce(crop_width, 0), coalesce(crop_height, 0),
-	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed FROM image`
+	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed, is_single FROM image`
 
 func scanImage(row pgx.CollectableRow) (*Image, error) {
 	i := &Image{}
 	err := row.Scan(&i.ImageUlid, &i.Image, &i.OriginalWidth, &i.OriginalHeight, &i.Top, &i.Left, &i.Scale,
-		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed)
+		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed, &i.IsSingle)
 	return i.withSizes(), err
 }
 
@@ -337,18 +371,18 @@ func (s *Service) LoadImages(ctx context.Context, siteUlid string, imageUlids []
 func (s *Service) saveImage(ctx context.Context, i *Image) error {
 	tag, err := s.db.Exec(ctx, `
 	UPDATE image SET image = $3, original_width = $4, original_height = $5, "top" = $6, "left" = $7, scale = $8,
-		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12
+		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12, is_single = $13
 	WHERE image_ulid = $1 AND site_ulid = $2`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed)
+		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed, i.IsSingle)
 	if err != nil || tag.RowsAffected() > 0 {
 		return err
 	}
 	_, err = s.db.Exec(ctx, `
-	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed, is_single)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed)
+		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed, i.IsSingle)
 	return err
 }
 
@@ -366,7 +400,8 @@ func (s *Service) DeleteImage(ctx context.Context, siteUlid, imageUlid string) (
 	return true, nil
 }
 
-// removeImageFiles deletes an original and every crop made from it
+// removeImageFiles deletes an original and every crop made from it, of either kind (a replaced
+// original may have been processed before the image became single, or after it stopped)
 func (s *Service) removeImageFiles(original string) {
 	p, err := s.imageDiskPath(original)
 	if err != nil {
@@ -378,5 +413,6 @@ func (s *Service) removeImageFiles(original string) {
 	for _, sz := range Sizes {
 		paths = append(paths, base+"_"+sz.Name+".webp")
 	}
+	paths = append(paths, base+"_"+SingleSize.Name+".webp")
 	removeQuietly(paths...)
 }

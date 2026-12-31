@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS "public"."image" (
     "date_created" timestamptz DEFAULT now(),
     "date_modified" timestamptz DEFAULT now(),
     "is_processed" boolean NOT NULL DEFAULT false,
+    "is_single" boolean NOT NULL DEFAULT false,
     PRIMARY KEY ("image_ulid")
 );
 CREATE INDEX IF NOT EXISTS image_site_ulid_date_created_idx ON image (site_ulid, date_created DESC);

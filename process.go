@@ -38,6 +38,10 @@ var Sizes = []Size{
 	{"fullhd", 2440},
 }
 
+// SingleSize is the one crop written for a single image (Image.IsSingle), wide enough for a column of
+// text on a retina screen
+var SingleSize = Size{"single", 1600}
+
 func (s *Service) queueProcessing(ctx context.Context, img *Image) {
 	if s.wfc == nil {
 		go func() {
@@ -56,7 +60,8 @@ func (s *Service) queueProcessing(ctx context.Context, img *Image) {
 	}
 }
 
-// ProcessImage writes every size for an image and marks it processed. Safe to rerun.
+// ProcessImage writes every size for an image (or the one for a single image) and marks it processed.
+// Safe to rerun.
 func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) error {
 	img, err := s.LoadImage(ctx, siteUlid, imageUlid)
 	if err != nil {
@@ -85,7 +90,7 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 
 func writeCrops(src image.Image, img *Image, base string) error {
 	crop := cropRect(img, src.Bounds())
-	for _, sz := range Sizes {
+	for _, sz := range img.sizes() {
 		w := min(sz.Width, crop.Dx())
 		h := max(1, int(math.Round(float64(w)*float64(crop.Dy())/float64(crop.Dx()))))
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))

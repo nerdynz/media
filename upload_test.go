@@ -9,12 +9,16 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	xwebp "golang.org/x/image/webp"
 )
 
 // memDB holds one image row, enough for uploadImage: the select that loads it, and the update that saves it
@@ -36,6 +40,7 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 		m.img.Top, m.img.Left, m.img.Scale = args[5].(float64), args[6].(float64), args[7].(float64)
 		m.img.CropWidth, m.img.CropHeight = args[8].(float64), args[9].(float64)
 		m.img.DateModified, m.img.IsProcessed = args[10].(time.Time), args[11].(bool)
+		m.img.IsSingle = args[12].(bool)
 		return pgconn.NewCommandTag("UPDATE 1"), nil
 	case contains(sql, "INSERT INTO image"):
 		m.img = &Image{
@@ -44,6 +49,7 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 			Top: args[5].(float64), Left: args[6].(float64), Scale: args[7].(float64),
 			CropWidth: args[8].(float64), CropHeight: args[9].(float64),
 			DateCreated: args[10].(time.Time), DateModified: args[11].(time.Time), IsProcessed: args[12].(bool),
+			IsSingle: args[13].(bool),
 		}
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 	case contains(sql, "SET is_processed = true"):
@@ -101,7 +107,7 @@ func (r *memRows) Scan(dest ...any) error {
 	*(dest[7].(*float64)), *(dest[8].(*float64)) = i.CropWidth, i.CropHeight
 	*(dest[9].(*string)) = i.SiteUlid
 	*(dest[10].(*time.Time)), *(dest[11].(*time.Time)) = i.DateCreated, i.DateModified
-	*(dest[12].(*bool)) = i.IsProcessed
+	*(dest[12].(*bool)), *(dest[13].(*bool)) = i.IsProcessed, i.IsSingle
 	return nil
 }
 
@@ -226,5 +232,50 @@ func TestANewImageWithNoCropUsesTheWholeFile(t *testing.T) {
 	post(t, s, pngBytes(t, 640, 480), nil)
 	if got, want := cropOf(db.get()), (crop{0, 0, 1, 640, 480, 640, 480}); got != want {
 		t.Errorf("crop = %+v, want %+v", got, want)
+	}
+}
+
+// a single image is processed before the upload answers: one webp, no bigger than SingleSize, and none of Sizes
+func TestASingleImageGetsOneCompressedCrop(t *testing.T) {
+	s, _ := newUploadService(t)
+	img := post(t, s, pngBytes(t, 2000, 1000), map[string]string{"single": "true"})
+	if !img.IsSingle || !img.IsProcessed {
+		t.Fatalf("isSingle = %v, isProcessed = %v, want both true in the upload's answer", img.IsSingle, img.IsProcessed)
+	}
+	if len(img.Sizes) != 1 || img.Sizes[SingleSize.Name] == "" {
+		t.Fatalf("sizes = %v, want only %q", img.Sizes, SingleSize.Name)
+	}
+
+	original, err := s.imageDiskPath(img.Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSuffix(original, filepath.Ext(original))
+	f, err := os.Open(base + "_" + SingleSize.Name + ".webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cfg, err := xwebp.DecodeConfig(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != SingleSize.Width || cfg.Height != SingleSize.Width/2 {
+		t.Errorf("single crop is %dx%d, want %dx%d", cfg.Width, cfg.Height, SingleSize.Width, SingleSize.Width/2)
+	}
+	for _, sz := range Sizes {
+		if _, err := os.Stat(base + "_" + sz.Name + ".webp"); err == nil {
+			t.Errorf("a single image got the %s crop too", sz.Name)
+		}
+	}
+}
+
+// a recrop that doesn't say leaves the image single
+func TestRecroppingASingleImageKeepsItSingle(t *testing.T) {
+	s, db := newUploadService(t)
+	first := post(t, s, pngBytes(t, 800, 600), map[string]string{"single": "true"})
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "-30", "y": "-40", "scale": "1", "cropWidth": "200", "cropHeight": "100"})
+	if !db.get().IsSingle {
+		t.Error("the recrop made it an image with every size")
 	}
 }

@@ -15,7 +15,7 @@ it here so every app gets it.
 | Max size        | 20MB (`MaxImageBytes`)                              | 50MB (`MaxFileBytes`)                           |
 | Stored at       | `ImageRoot/<site>/<ulid>.<ext>`                     | `FileRoot/<site>/<ulid>/<filename>`             |
 | Served          | Publicly, as static files at `ImagePath`            | Only through `GET /file/:ulid/download` (auth)  |
-| Processing      | Cropped to five WebP sizes                          | None; sha256 recorded                           |
+| Processing      | Cropped to five WebP sizes, or one when `single`    | None; sha256 recorded                           |
 | Table           | `image`                                             | `file`                                          |
 
 An image is public once uploaded, because pages link to it straight off disk. Anything a customer
@@ -55,9 +55,12 @@ another site's, `413` too big, `415` wrong type, `500` everything else (logged).
 | `scale`         | The cropper shows the image at `scale` times natural size.                           |
 | `x`, `y`        | The image's offset inside the crop frame, in displayed pixels (negative once panned). |
 | `cropWidth`, `cropHeight` | The crop frame, in displayed pixels.                                       |
+| `single`        | `true` for one compressed crop instead of five sizes, e.g. an image in rich text. Left out, an existing image keeps what it was. |
 
 Every crop field is optional. Leave them out, e.g. from a plain `<input type="file">` form, and the
-whole image is used. Each save sets `isProcessed` to false and queues processing.
+whole image is used. Each save sets `isProcessed` to false and queues processing. A single image
+is processed before the answer instead, so its JSON already has `isProcessed: true` and the
+compressed `sizes.single`. Put that url, not `image`, in whatever you save.
 
 ### Image JSON
 
@@ -71,6 +74,7 @@ whole image is used. Each save sets `isProcessed` to false and queues processing
   "dateCreated": "2026-11-01T21:04:05.123+13:00",
   "dateModified": "2026-11-01T21:04:05.123+13:00",
   "isProcessed": true,
+  "isSingle": false,
   "sizes": {
     "mobile": "/uploads/images/<site>/01JBY..._mobile.webp?v=1793520245",
     "tablet": "...", "desktop": "...", "widescreen": "...", "fullhd": "..."
@@ -78,7 +82,8 @@ whole image is used. Each save sets `isProcessed` to false and queues processing
 }
 ```
 
-`sizes` only appears once processing has finished. Until then, show `image`, the original.
+`sizes` only appears once processing has finished. Until then, show `image`, the original. A
+single image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY..._single.webp?v=..." }`.
 
 ### File JSON
 
@@ -120,6 +125,9 @@ Processing crops the original to the stored frame, then writes one lossy WebP (q
 | `widescreen` | 1920  |
 | `fullhd`     | 2440  |
 
+A single image gets one of these instead, `<original name>_single.webp`, 1600 wide: enough for a
+column of text on a retina screen.
+
 A crop is never scaled up, so a small original gives smaller files than these widths. Heights
 follow the crop's aspect ratio. URLs carry `?v=<dateModified>` so a recrop isn't hidden by the
 browser cache. The original keeps a fresh ulid name on each upload for the same reason.
@@ -145,6 +153,7 @@ img, err := mediaSvc.LoadImage(ctx, siteUlid, block.ImageUlid)
 ```
 
 `URL` falls back to the original until the image is processed, and `Srcset` is empty until then.
+For a single image `URL` gives the one crop whatever size is asked for, and `Srcset` is always empty.
 
 From the SPA, use `sizes` from the JSON.
 
@@ -176,7 +185,9 @@ Then:
 1. **Migrations.** Copy `migrations/image.*.sql` and `migrations/file.*.sql` into the app's
    `migrations/` with a fresh `<unix time>_create_<table>` name. For databases partitioned by site
    (cliq), use `migrations/partitioned/` instead. `image.up.sql` matches the table scribe already
-   has, so it's a no-op there.
+   has, so it's a no-op there. An app whose image table predates `is_single` (v0.3.0) also needs
+   `migrations/image_is_single.up.sql`, for either shape: media selects the column, so upgrading
+   without it breaks every image route.
 2. **Git.** Add the upload folders (`uploads/`) to `.gitignore`.
 3. **Deploys.** Uploads live on disk, so `ImageRoot` and `FileRoot` must be on a persistent volume
    in production.
