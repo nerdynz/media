@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS "public"."image" (
     "is_processed" boolean NOT NULL DEFAULT false,
     "is_single" boolean NOT NULL DEFAULT false,
     "size" bigint NOT NULL DEFAULT 0,
+    "keeps_original" boolean NOT NULL DEFAULT false,
     PRIMARY KEY ("image_ulid")
 );
 CREATE INDEX IF NOT EXISTS image_site_ulid_date_created_idx ON image (site_ulid, date_created DESC);

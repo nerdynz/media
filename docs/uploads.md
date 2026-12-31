@@ -14,15 +14,17 @@ What an app's images are for is `Config.Kind`, and it decides how they're served
 |------------|----------------------------------------------|----------------------------------------------------|
 | Who sees them | Anyone, search engines included           | The logged in site they belong to, nobody else     |
 | Served     | Static files at `ImagePath`, or a CDN's own URLs | Only through `ImageServer`, which checks `Config.Site` against the site folder in the path: 401 with no session, 404 for another site's |
-| Stored     | The original, and five sizes for `srcset` made from it in the background | One WebP, cropped and compressed before the upload answers. No original, no other sizes |
+| Stored     | The original, and five sizes for `srcset` made from it in the background | One WebP, cropped and compressed before the upload answers. No original unless the upload asks to keep it |
 
 Crops are WebP. JPEG uploads (photos) are written lossy at quality 80. PNG and GIF uploads
 (screenshots, logos, line art, which lossy blurs) are written lossless, usually still smaller than
 the PNG.
 
-An App keeps as little as possible, so its upload is thrown away once it's compressed. A recrop
-works from the stored WebP (so it's of what was kept, and a lossy one loses a little more each time);
-to frame more than was kept, upload the image again.
+An App keeps as little as possible, so its upload is thrown away once it's compressed (rich text). A
+recrop works from the stored WebP (so it's of what was kept, and a lossy one loses a little more
+each time); to frame more than was kept, upload the image again. An upload with `keepOriginal`
+(a logo that's recropped and printed) is kept as it was instead, with the WebP beside it as its
+crop, and recrops are always from the original.
 
 An App's images are behind its login, so they can't go anywhere a login can't follow: an email
 body, for one. Attach them instead.
@@ -77,6 +79,7 @@ another site's, `413` too big, `415` wrong type, `500` everything else (logged).
 | `scale`         | The cropper shows the image at `scale` times natural size.                           |
 | `x`, `y`        | The image's offset inside the crop frame, in displayed pixels (negative once panned). |
 | `cropWidth`, `cropHeight` | The crop frame, in displayed pixels.                                       |
+| `keepOriginal`  | App only: `true` keeps the upload as the original, beside its WebP crop. `false` drops a kept one. Left out, an existing image stays as it is. |
 
 Every crop field is optional. Leave them out, e.g. from a plain `<input type="file">` form, and the
 whole image is used. Each save sets `isProcessed` to false and queues processing. An App's image
@@ -106,10 +109,11 @@ stored WebP, under a fresh name on every save. Its crop fields are reset to that
 
 `sizes` only appears once processing has finished. Until then, show `image`, the original. An
 App image's `sizes` is `{ "single": "/uploads/images/<site>/01JBY....webp?v=..." }`, its `image`
-with a version, and its `isSingle` is true.
+with a version, and its `isSingle` is true. One that `keepsOriginal` has the original as `image`
+and its crop, `<original name>_single.webp`, as `sizes.single`.
 
 `size` is every byte stored for the image: a Website's original plus its crops once processed, an
-App's one WebP.
+App's one WebP (plus its original when it's kept).
 
 ### File JSON
 
@@ -214,8 +218,9 @@ Then:
    `migrations/` with a fresh `<unix time>_create_<table>` name. For databases partitioned by site
    (cliq), use `migrations/partitioned/` instead. `image.up.sql` matches the table scribe already
    has, so it's a no-op there. An app whose image table predates `is_single` (v0.3.0) also needs
-   `migrations/image_is_single.up.sql`, and one from before `size` (v0.6.0) needs
-   `migrations/image_size.up.sql`, for either shape: media selects the columns, so upgrading
+   `migrations/image_is_single.up.sql`, one from before `size` (v0.6.0) needs
+   `migrations/image_size.up.sql`, and one from before `keeps_original` (v0.9.0) needs
+   `migrations/image_keeps_original.up.sql`, for either shape: media selects the columns, so upgrading
    without them breaks every image route. Images saved before `size` count as 0 bytes until
    they're recropped or replaced.
 2. **Git.** Add the upload folders (`uploads/`) to `.gitignore`.

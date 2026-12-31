@@ -44,7 +44,7 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 		m.img.Top, m.img.Left, m.img.Scale = args[5].(float64), args[6].(float64), args[7].(float64)
 		m.img.CropWidth, m.img.CropHeight = args[8].(float64), args[9].(float64)
 		m.img.DateModified, m.img.IsProcessed = args[10].(time.Time), args[11].(bool)
-		m.img.IsSingle, m.img.Size = args[12].(bool), args[13].(int64)
+		m.img.IsSingle, m.img.Size, m.img.KeepsOriginal = args[12].(bool), args[13].(int64), args[14].(bool)
 		return pgconn.NewCommandTag("UPDATE 1"), nil
 	case contains(sql, "INSERT INTO image"):
 		m.img = &Image{
@@ -53,7 +53,7 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 			Top: args[5].(float64), Left: args[6].(float64), Scale: args[7].(float64),
 			CropWidth: args[8].(float64), CropHeight: args[9].(float64),
 			DateCreated: args[10].(time.Time), DateModified: args[11].(time.Time), IsProcessed: args[12].(bool),
-			IsSingle: args[13].(bool), Size: args[14].(int64),
+			IsSingle: args[13].(bool), Size: args[14].(int64), KeepsOriginal: args[15].(bool),
 		}
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 	case contains(sql, "SET is_processed = true"):
@@ -130,7 +130,7 @@ func (r *memRows) Scan(dest ...any) error {
 	*(dest[9].(*string)) = i.SiteUlid
 	*(dest[10].(*time.Time)), *(dest[11].(*time.Time)) = i.DateCreated, i.DateModified
 	*(dest[12].(*bool)), *(dest[13].(*bool)) = i.IsProcessed, i.IsSingle
-	*(dest[14].(*int64)) = i.Size
+	*(dest[14].(*bool)), *(dest[15].(*int64)) = i.KeepsOriginal, i.Size
 	return nil
 }
 
@@ -584,5 +584,51 @@ func TestImageSizeCountsTheOriginalAndCrops(t *testing.T) {
 		if u.Images != 1 || u.ImageBytes != db.get().Size || u.Bytes() != u.ImageBytes {
 			t.Errorf("kind %d: usage = %+v", kind, u)
 		}
+	}
+}
+
+// with keepOriginal an App image keeps the upload as it was, with its crop beside it, and a recrop is
+// always from that original
+func TestAnAppImageCanKeepItsOriginal(t *testing.T) {
+	s, db := newKindService(t, App)
+	upload := pngBytes(t, 800, 600)
+	first := post(t, s, upload, map[string]string{"keepOriginal": "true", "x": "-100", "y": "-50", "scale": "1", "cropWidth": "400", "cropHeight": "200"})
+	if !first.KeepsOriginal || !strings.HasSuffix(first.Image, ".png") {
+		t.Fatalf("image = %q, keepsOriginal = %v, want the png kept", first.Image, first.KeepsOriginal)
+	}
+	root := s.images.(*Disk).Root
+	key, _ := s.imageKey(first.Image)
+	original := filepath.Join(root, key)
+	crop := filepath.Join(root, cropKey(strings.TrimSuffix(key, filepath.Ext(key)), SingleSize))
+	if kept, err := os.ReadFile(original); err != nil || !bytes.Equal(kept, upload) {
+		t.Fatalf("the original isn't the upload as it was: %v", err)
+	}
+	if cfg := webpConfig(t, crop); cfg.Width != 400 || cfg.Height != 200 {
+		t.Errorf("crop is %dx%d, want 400x200", cfg.Width, cfg.Height)
+	}
+	if got := len(filesUnder(t, root)); got != 2 {
+		t.Errorf("stored %d files, want the original and its crop", got)
+	}
+	if !strings.Contains(first.URL("mobile"), "_single.webp?v=") || !strings.Contains(first.Sizes[SingleSize.Name], "_single.webp?v=") {
+		t.Errorf("urls %q / %v, want the crop", first.URL("mobile"), first.Sizes)
+	}
+	if want := diskBytes(t, root); first.Size != want {
+		t.Errorf("size = %d, want %d on disk", first.Size, want)
+	}
+
+	// a recrop that doesn't say keeps the original, and crops it afresh
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "x": "0", "y": "0", "scale": "1", "cropWidth": "600", "cropHeight": "300"})
+	got := db.get()
+	if got.Image != first.Image || !got.KeepsOriginal {
+		t.Errorf("the recrop replaced the original: %q -> %q", first.Image, got.Image)
+	}
+	if cfg := webpConfig(t, crop); cfg.Width != 600 || cfg.Height != 300 {
+		t.Errorf("recropped to %dx%d, want 600x300 from the original", cfg.Width, cfg.Height)
+	}
+
+	// and one that says not to drops it, leaving one webp
+	post(t, s, nil, map[string]string{"ulid": first.ImageUlid, "keepOriginal": "false"})
+	if files := filesUnder(t, root); len(files) != 1 || !strings.HasSuffix(files[0], ".webp") || strings.Contains(files[0], "_single") {
+		t.Errorf("stored %v, want only the image's own webp", files)
 	}
 }

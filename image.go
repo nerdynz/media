@@ -40,9 +40,13 @@ type Image struct {
 	DateCreated    time.Time `json:"dateCreated"`
 	DateModified   time.Time `json:"dateModified"`
 	IsProcessed    bool      `json:"isProcessed"`
-	// IsSingle images are stored as one compressed webp (no bigger than SingleSize) and nothing else, no
-	// original: every image saved by an App. Recorded so a change of kind doesn't misread old rows
+	// IsSingle images have one compressed webp (no bigger than SingleSize) instead of every size in
+	// Sizes: every image saved by an App. Recorded so a change of kind doesn't misread old rows
 	IsSingle bool `json:"isSingle"`
+	// KeepsOriginal App images (uploaded with keepOriginal, e.g. a logo that's recropped and printed)
+	// store the upload as Image, with the webp beside it as its crop. Without it, the webp is all
+	// there is, and it's Image.
+	KeepsOriginal bool `json:"keepsOriginal"`
 	// Size is every byte stored for the image: the original, and its crops once processed
 	Size int64 `json:"size"`
 	// Sizes maps size name (mobile ... fullhd, or single) to its crop's URL, once processed
@@ -56,8 +60,11 @@ func (i *Image) URL(size string) string {
 	if !i.IsProcessed || size == "" {
 		return i.Image
 	}
-	if i.IsSingle {
+	if i.IsSingle && !i.KeepsOriginal {
 		return fmt.Sprintf("%s?v=%d", i.Image, i.DateModified.Unix())
+	}
+	if i.IsSingle {
+		size = SingleSize.Name
 	}
 	base := strings.TrimSuffix(i.Image, path.Ext(i.Image))
 	return fmt.Sprintf("%s_%s.webp?v=%d", base, size, i.DateModified.Unix())
@@ -201,7 +208,12 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 	}
 	img.DateModified = time.Now()
 	if s.cfg.Kind == App {
-		s.saveAppImage(ctx, w, img, upload, oldOriginal)
+		// left out, an existing image stays as it is
+		keep := img.KeepsOriginal
+		if v := r.FormValue("keepOriginal"); v != "" {
+			keep = v == "true" || v == "1"
+		}
+		s.saveAppImage(ctx, w, img, upload, oldOriginal, keep)
 		return
 	}
 	img.IsSingle = false
@@ -219,12 +231,16 @@ func (s *Service) uploadImage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, img)
 }
 
-// saveAppImage crops and compresses an App image in memory and stores only that: one webp, no original
-// and no crops beside it, to keep as little as possible. upload is a new file, or nil to recrop the
-// image as it's stored, so a recrop works from the compressed image and loses a little each time. It's
-// done before answering, so the caller (rich text) can put the url straight into what it saves.
-func (s *Service) saveAppImage(ctx context.Context, w http.ResponseWriter, img *Image, upload []byte, old string) {
-	if upload == nil {
+// saveAppImage crops and compresses an App image before answering, so the caller (rich text) can put
+// the url straight into what it saves. To keep as little as possible it stores only that one webp,
+// and throws the upload away. With keep (a logo that's recropped and printed) the upload is kept as
+// the original too, with the webp beside it as its crop.
+//
+// upload is a new file, or nil to recrop: from the original when one's kept, otherwise from the stored
+// webp, which loses a little each time. old is an image a new upload replaces.
+func (s *Service) saveAppImage(ctx context.Context, w http.ResponseWriter, img *Image, upload []byte, old string, keep bool) {
+	fromStored := upload == nil
+	if fromStored {
 		key, ok := s.imageKey(img.Image)
 		if !ok {
 			s.serverError(w, "loading image", errors.New(img.Image+" isn't in the image storage"))
@@ -241,6 +257,7 @@ func (s *Service) saveAppImage(ctx context.Context, w http.ResponseWriter, img *
 			s.serverError(w, "loading image", err)
 			return
 		}
+		// replaced unless it's a kept original, which a recrop keeps
 		old = img.Image
 	}
 	src, _, err := image.Decode(bytes.NewReader(upload))
@@ -248,29 +265,53 @@ func (s *Service) saveAppImage(ctx context.Context, w http.ResponseWriter, img *
 		http.Error(w, "that file isn't a readable image", http.StatusUnsupportedMediaType)
 		return
 	}
-	buf, err := encodeCrop(src, cropRect(img, src.Bounds()), SingleSize.Width, isLosslessImage(upload))
+	crop, err := encodeCrop(src, cropRect(img, src.Bounds()), SingleSize.Width, isLosslessImage(upload))
 	if err != nil {
 		s.serverError(w, "compressing image", err)
 		return
 	}
-	bounds := buf.bounds
-	size := int64(buf.Len())
 
-	// a fresh name each time, so a recropped image never comes back out of a browser cache
-	key := img.SiteUlid + "/" + ulid.Make().String() + ".webp"
-	if err := s.images.Put(ctx, key, &buf.Buffer, "image/webp"); err != nil {
-		s.serverError(w, "saving image", err)
-		return
+	// new keys get a fresh name each time, so a replaced image never comes back out of a browser cache
+	var written []string
+	put := func(key string, body []byte, contentType string) bool {
+		if err := s.images.Put(ctx, key, bytes.NewReader(body), contentType); err != nil {
+			s.images.Delete(ctx, written...)
+			s.serverError(w, "saving image", err)
+			return false
+		}
+		written = append(written, key)
+		return true
 	}
-	img.Image = s.imageURL(key)
-	// what's stored is the crop: a recrop is of it, whole unless the cropper says otherwise
-	img.OriginalWidth, img.OriginalHeight = float64(bounds.Dx()), float64(bounds.Dy())
-	img.Left, img.Top, img.Scale = 0, 0, 1
-	img.CropWidth, img.CropHeight = img.OriginalWidth, img.OriginalHeight
-	img.Size = size
-	img.IsSingle, img.IsProcessed = true, true
+	if keep {
+		if !fromStored {
+			contentType := http.DetectContentType(upload)
+			key := img.SiteUlid + "/" + ulid.Make().String() + imageTypes[contentType]
+			if !put(key, upload, contentType) {
+				return
+			}
+			img.Image = s.imageURL(key)
+		}
+		key, _ := s.imageKey(img.Image)
+		// the crop goes beside the original, the geometry stays on the original
+		if !put(cropKey(strings.TrimSuffix(key, path.Ext(key)), SingleSize), crop.Bytes(), "image/webp") {
+			return
+		}
+		img.Size = int64(len(upload) + crop.Len())
+	} else {
+		key := img.SiteUlid + "/" + ulid.Make().String() + ".webp"
+		if !put(key, crop.Bytes(), "image/webp") {
+			return
+		}
+		img.Image = s.imageURL(key)
+		// what's stored is the crop: a recrop is of it, whole unless the cropper says otherwise
+		img.OriginalWidth, img.OriginalHeight = float64(crop.bounds.Dx()), float64(crop.bounds.Dy())
+		img.Left, img.Top, img.Scale = 0, 0, 1
+		img.CropWidth, img.CropHeight = img.OriginalWidth, img.OriginalHeight
+		img.Size = int64(crop.Len())
+	}
+	img.IsSingle, img.IsProcessed, img.KeepsOriginal = true, true, keep
 	if err := s.saveImage(ctx, img); err != nil {
-		s.images.Delete(ctx, key)
+		s.images.Delete(ctx, written...)
 		s.serverError(w, "saving image", err)
 		return
 	}
@@ -398,12 +439,12 @@ func (s *Service) deleteImage(w http.ResponseWriter, r *http.Request) {
 
 const imageSelect = `SELECT image_ulid, coalesce(image, ''), coalesce(original_width, 0), coalesce(original_height, 0),
 	coalesce("top", 0), coalesce("left", 0), coalesce(scale, 1), coalesce(crop_width, 0), coalesce(crop_height, 0),
-	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed, is_single, size FROM image`
+	site_ulid, coalesce(date_created, now()), coalesce(date_modified, now()), is_processed, is_single, keeps_original, size FROM image`
 
 func scanImage(row pgx.CollectableRow) (*Image, error) {
 	i := &Image{}
 	err := row.Scan(&i.ImageUlid, &i.Image, &i.OriginalWidth, &i.OriginalHeight, &i.Top, &i.Left, &i.Scale,
-		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed, &i.IsSingle, &i.Size)
+		&i.CropWidth, &i.CropHeight, &i.SiteUlid, &i.DateCreated, &i.DateModified, &i.IsProcessed, &i.IsSingle, &i.KeepsOriginal, &i.Size)
 	return i.withSizes(), err
 }
 
@@ -442,18 +483,18 @@ func (s *Service) LoadImages(ctx context.Context, siteUlid string, imageUlids []
 func (s *Service) saveImage(ctx context.Context, i *Image) error {
 	tag, err := s.db.Exec(ctx, `
 	UPDATE image SET image = $3, original_width = $4, original_height = $5, "top" = $6, "left" = $7, scale = $8,
-		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12, is_single = $13, size = $14
+		crop_width = $9, crop_height = $10, date_modified = $11, is_processed = $12, is_single = $13, size = $14, keeps_original = $15
 	WHERE image_ulid = $1 AND site_ulid = $2`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed, i.IsSingle, i.Size)
+		i.CropWidth, i.CropHeight, i.DateModified, i.IsProcessed, i.IsSingle, i.Size, i.KeepsOriginal)
 	if err != nil || tag.RowsAffected() > 0 {
 		return err
 	}
 	_, err = s.db.Exec(ctx, `
-	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed, is_single, size)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+	INSERT INTO image (image_ulid, site_ulid, image, original_width, original_height, "top", "left", scale, crop_width, crop_height, date_created, date_modified, is_processed, is_single, size, keeps_original)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		i.ImageUlid, i.SiteUlid, i.Image, i.OriginalWidth, i.OriginalHeight, i.Top, i.Left, i.Scale,
-		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed, i.IsSingle, i.Size)
+		i.CropWidth, i.CropHeight, i.DateCreated, i.DateModified, i.IsProcessed, i.IsSingle, i.Size, i.KeepsOriginal)
 	return err
 }
 
