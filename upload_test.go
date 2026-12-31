@@ -59,14 +59,6 @@ func (m *memDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Command
 		if m.img != nil {
 			m.img.IsProcessed, m.img.Size = true, args[3].(int64)
 		}
-	case contains(sql, "SET is_single ="):
-		if m.img != nil {
-			m.img.IsSingle = args[2].(bool)
-		}
-	case contains(sql, "SET size ="):
-		if m.img != nil {
-			m.img.Size = args[2].(int64)
-		}
 	}
 	return pgconn.NewCommandTag("UPDATE 1"), nil
 }
@@ -550,72 +542,6 @@ func TestImageSizeCountsTheOriginalAndCrops(t *testing.T) {
 		}
 		if u.Images != 1 || u.ImageBytes != db.get().Size || u.Bytes() != u.ImageBytes {
 			t.Errorf("kind %d: usage = %+v", kind, u)
-		}
-	}
-}
-
-// an image from before media knew sizes, with every size, in what's now an App: Reconcile makes it single,
-// removes its five crops and gives it its size
-func TestReconcileConvertsAnOldImage(t *testing.T) {
-	website, db := newUploadService(t)
-	post(t, website, pngBytes(t, 1300, 650), nil)
-	root := website.images.(*Disk).Root
-	db.mu.Lock()
-	db.img.Size = 0
-	db.mu.Unlock()
-
-	app, err := New(Config{Kind: App, DB: db, Site: website.cfg.Site, ImageRoot: root, FileRoot: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	got := db.get()
-	if !got.IsSingle {
-		t.Error("still has every size")
-	}
-	key, _ := app.imageKey(got.Image)
-	base := filepath.Join(root, strings.TrimSuffix(key, filepath.Ext(key)))
-	for _, sz := range Sizes {
-		if _, err := os.Stat(base + "_" + sz.Name + ".webp"); err == nil {
-			t.Errorf("the old %s crop is still there", sz.Name)
-		}
-	}
-	if _, err := os.Stat(base + "_" + SingleSize.Name + ".webp"); err != nil {
-		t.Errorf("no single crop: %v", err)
-	}
-	if want := diskBytes(t, root); got.Size != want {
-		t.Errorf("size = %d, want %d on disk", got.Size, want)
-	}
-}
-
-// an image of the right kind with no size is only measured, not processed again
-func TestReconcileMeasuresWithoutReprocessing(t *testing.T) {
-	s, db := newUploadService(t)
-	post(t, s, pngBytes(t, 800, 400), nil)
-	want := db.get().Size
-	db.mu.Lock()
-	db.img.Size = 0
-	db.mu.Unlock()
-	root := s.images.(*Disk).Root
-	before := map[string]time.Time{}
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, _ error) error {
-		if !d.IsDir() {
-			info, _ := d.Info()
-			before[p] = info.ModTime()
-		}
-		return nil
-	})
-	if err := s.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := db.get().Size; got != want {
-		t.Errorf("size = %d, want %d", got, want)
-	}
-	for p, mod := range before {
-		if info, err := os.Stat(p); err != nil || !info.ModTime().Equal(mod) {
-			t.Errorf("%s was rewritten", p)
 		}
 	}
 }

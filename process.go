@@ -71,8 +71,8 @@ func (s *Service) queueProcessing(ctx context.Context, img *Image) {
 	}
 }
 
-// ProcessImage writes every size for an image (or the one for a single image), removes any crops
-// left from the other kind, and marks it processed with its size. Safe to rerun.
+// ProcessImage writes every size for an image (or the one for a single image) and marks it processed
+// with its size. Safe to rerun.
 func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) error {
 	img, err := s.LoadImage(ctx, siteUlid, imageUlid)
 	if err != nil {
@@ -95,31 +95,14 @@ func (s *Service) ProcessImage(ctx context.Context, siteUlid, imageUlid string) 
 	if err != nil {
 		return fmt.Errorf("decoding %s: %w", img.Image, err)
 	}
-	base := strings.TrimSuffix(key, path.Ext(key))
-	crops, err := s.writeCrops(ctx, src, img, base, isLossless(key))
+	crops, err := s.writeCrops(ctx, src, img, strings.TrimSuffix(key, path.Ext(key)), isLossless(key))
 	if err != nil {
 		return err
-	}
-	// an image that changed kind (single, or every size) still has the old kind's crops
-	if err := s.images.Delete(ctx, staleCropKeys(img, base)...); err != nil {
-		s.log.Warn("media: removing an image's old crops", "image", img.ImageUlid, "err", err)
 	}
 	// only if nobody recropped while this ran, otherwise their job marks it
 	_, err = s.db.Exec(ctx, `UPDATE image SET is_processed = true, size = $4 WHERE site_ulid = $1 AND image_ulid = $2 AND date_modified = $3`,
 		siteUlid, imageUlid, img.DateModified, int64(len(raw))+crops)
 	return err
-}
-
-// staleCropKeys are the crops of the kind img isn't
-func staleCropKeys(img *Image, base string) []string {
-	if !img.IsSingle {
-		return []string{cropKey(base, SingleSize)}
-	}
-	keys := make([]string, 0, len(Sizes))
-	for _, sz := range Sizes {
-		keys = append(keys, cropKey(base, sz))
-	}
-	return keys
 }
 
 // writeCrops puts each of img's sizes beside its original, whose key without the extension is base,

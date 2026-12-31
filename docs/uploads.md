@@ -211,8 +211,8 @@ Then:
    has, so it's a no-op there. An app whose image table predates `is_single` (v0.3.0) also needs
    `migrations/image_is_single.up.sql`, and one from before `size` (v0.6.0) needs
    `migrations/image_size.up.sql`, for either shape: media selects the columns, so upgrading
-   without them breaks every image route. Then call `Reconcile` (below) to measure the existing
-   images.
+   without them breaks every image route. Images saved before `size` count as 0 bytes until
+   they're recropped or replaced.
 2. **Git.** Add the upload folders (`uploads/`) to `.gitignore`.
 3. **Deploys.** On the default `Disk` storage uploads live on disk, so `ImageRoot` and `FileRoot`
    must be on a persistent volume in production. See Storage below for putting them elsewhere.
@@ -220,24 +220,11 @@ Then:
    when `RoutePrefix` is set. When the SPA authenticates with a header rather than a cookie, pass
    it via `headers`.
 
-## Usage and Reconcile
+## Usage
 
 `mediaSvc.Usage(ctx, siteUlid)` totals a site's storage from the rows: images (originals and their
 crops) and files, each as a count and bytes. A site's database rows are in its own partitions (in a
 partitioned database like cliq's), so `pg_total_relation_size` over them gives the rest.
-
-`mediaSvc.Reconcile(ctx)` brings older images up to date, every site's. An image of the wrong kind
-for the app (five sizes in an App, from before it was one, or single in a Website) is processed
-again, which also removes its old crops. An image with no `size` is measured from storage without
-being processed again. Each image is only done once, so call it at startup in a goroutine:
-
-```go
-go func() {
-	if err := mediaSvc.Reconcile(context.Background()); err != nil {
-		slog.Warn("media: reconcile", "err", err)
-	}
-}()
-```
 
 ## Storage
 
